@@ -17,3 +17,8 @@ pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Current number of pending (queued + in-flight) DirectStorage read requests,
+/// updated by `larp-hle` and sampled lock-free by `larp-gpu` spike tracing.
+pub static DSTORAGE_PENDING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);

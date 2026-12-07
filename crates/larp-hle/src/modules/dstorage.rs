@@ -599,6 +599,15 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// Publishes the requests waiting for a worker and those running, over
+    /// every queue, for `larp-gpu`'s spike tracing: one relaxed store, which
+    /// readers never have to lock for.
+    fn publish_pending(&self) {
+        let (waiting, running) =
+            self.lanes.values().fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()));
+        larp_core::DSTORAGE_PENDING.store(waiting + running, Ordering::Relaxed);
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -684,14 +693,16 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        Some(Job {
+        let job = Job {
             lane: id,
             seq,
             request,
             into,
             staging,
             queued,
-        })
+        };
+        self.publish_pending();
+        Some(job)
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -707,6 +718,7 @@ impl Lanes {
             }
             lane.flush();
         }
+        self.publish_pending();
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -744,6 +756,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        self.publish_pending();
     }
 }
 
@@ -843,6 +856,7 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    lanes.publish_pending();
     scheduler.finished.notify_all();
     drop(lanes);
     for into in dropped {
