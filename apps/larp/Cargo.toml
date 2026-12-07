@@ -16,7 +16,10 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
-mimalloc.workspace = true
+# The process's allocator (`main.rs` `HEAP`): a feature of its own
+# (`mimalloc`, on by default) so `--no-default-features` runs the system
+# allocator for an A/B without a rebuild of the workspace.
+mimalloc = { workspace = true, optional = true }
 anyhow.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
@@ -28,6 +31,10 @@ tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]
+default = ["mimalloc"]
+# mimalloc as the process's global allocator (`main.rs` `HEAP`).
+# `--no-default-features` runs the system allocator instead.
+mimalloc = ["dep:mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

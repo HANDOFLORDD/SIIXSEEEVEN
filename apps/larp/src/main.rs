@@ -44,7 +44,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
-#[cfg(not(feature = "diagnostics"))]
+///
+/// The feature `mimalloc` (on by default) selects it: `--no-default-features`
+/// is the system allocator, for an A/B of the two without touching the code.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -53,9 +56,15 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "mimalloc", feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+/// Without `mimalloc`, a diagnostics build still counts the system
+/// allocator's blocks (the same lines, from the same code).
+#[cfg(all(feature = "diagnostics", not(feature = "mimalloc")))]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<std::alloc::System> = larp_gpu::Counting(std::alloc::System);
 
 #[derive(Parser)]
 #[command(

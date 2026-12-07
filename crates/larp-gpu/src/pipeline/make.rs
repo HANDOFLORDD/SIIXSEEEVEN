@@ -435,18 +435,114 @@ fn refresh_drawn_commit_guard() {
 }
 
 fn drawn_before(key: &str) -> bool {
+    drawn_set().contains(key)
+}
+
+/// The pipelines draws asked for in earlier runs (`super::created::drawn`),
+/// read from disk once: the ones kept resident ([`keep_drawn_pipeline`]) and,
+/// with `LARP_WARM_DRAWN_ONLY`, the ones warmed.
+fn drawn_set() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+/// The base keys earlier runs asked a quad mask variant of
+/// (`super::created::quads`), read once: with `LARP_WARM_DRAWN_ONLY` their
+/// variants are warmed too.
+fn quads_set() -> &'static std::collections::HashSet<String> {
+    static QUADS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    QUADS.get_or_init(super::created::quads)
+}
+
+/// The bake pixel shaders' short hashes ([`crate::draw::BAKE_PIXEL_SHADERS`]
+/// names them whole): the form a listing has, before its shaders are
+/// resolved.
+fn bake_shorts() -> &'static std::collections::HashSet<u64> {
+    static SHORTS: OnceLock<std::collections::HashSet<u64>> = OnceLock::new();
+    SHORTS.get_or_init(|| {
+        crate::draw::BAKE_PIXEL_SHADERS
+            .iter()
+            .filter_map(|hash| u64::from_str_radix(hash, 16).ok())
+            .collect()
+    })
+}
+
+/// `LARP_WARM_DRAWN_ONLY=1`: the startup warms only the pipelines an earlier
+/// run drew with, the computes, the lasting ones (the one-time bakes) and the
+/// quad mask variants of those, instead of every pipeline any earlier run
+/// created. A cold start's warming then takes about a minute for ~6,800-7,100
+/// pipelines instead of hours for 88,792. Off unless `1`.
+fn parse_warm_drawn_only(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn warm_drawn_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_warm_drawn_only(std::env::var("LARP_WARM_DRAWN_ONLY").ok().as_deref());
+        if on {
             tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                "pipelines (LARP_WARM_DRAWN_ONLY): only the pipelines earlier runs drew with, the computes, the \
+                 lasting ones and their quad mask variants are warmed"
             );
-            drawn
-        })
-        .contains(key)
+        }
+        on
+    })
+}
+
+/// Whether [`warm_drawn_only`] narrows what is warmed here: on, and with a
+/// list of drawn pipelines to narrow it to. Without one (a first run, before
+/// any draw has been recorded) everything is warmed, as before.
+fn warm_drawn_only_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        if !warm_only_applies(warm_drawn_only(), drawn_set().is_empty()) {
+            if warm_drawn_only() {
+                tracing::info!(
+                    "pipelines (LARP_WARM_DRAWN_ONLY): no drawn list from earlier runs yet; warming every pipeline"
+                );
+            }
+            return false;
+        }
+        true
+    })
+}
+
+/// Whether [`warm_drawn_only`] narrows what is warmed: asked for, and with a
+/// list of drawn pipelines to narrow it to. Without one (a first run, before
+/// any draw has been recorded) everything is warmed, as before.
+fn warm_only_applies(asked: bool, drawn_empty: bool) -> bool {
+    asked && !drawn_empty
+}
+
+/// Whether a pipeline that would be warmed is warmed with
+/// `LARP_WARM_DRAWN_ONLY`: a compute (never in the drawn list, ~2,682 of
+/// them), a lasting one (the 12 one-time bake pixel shaders), one kept for
+/// the world's load (`LARP_KEEP_WORLD_LOAD`), one an earlier run drew with, or
+/// the base of a quad mask variant an earlier run asked for (a variant is
+/// warmed only where its base was).
+fn should_prewarm(
+    computes: bool,
+    lasting: bool,
+    world: bool,
+    key: &str,
+    drawn: &std::collections::HashSet<String>,
+    quads: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    computes || lasting || world || drawn.contains(key) || quads.is_some_and(|quads| quads.contains(key))
 }
 
 /// Whether a quad mask variant is kept resident once made: yes, unless the
@@ -1254,7 +1350,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    // `LARP_WARM_DRAWN_ONLY`: a pipeline nothing of this kind needs yet is
+    // not queued (it still has its `Pending` in `SHARED`, and its first draw
+    // makes it through `ready` and the frame's wait budget), so a cold
+    // start's warming is the pipelines the title actually uses.
+    let warmed = !warm_drawn_only_active()
+        || should_prewarm(
+            p.computes(),
+            p.lasting(),
+            p.world.load(Ordering::Relaxed),
+            p.key(),
+            drawn_set(),
+            Some(quads_set()),
+        );
+    if warmed {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1265,7 +1376,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
-    if quad_prewarm()
+    if warmed
+        && quad_prewarm()
         && !PHASES_DONE.load(Ordering::Relaxed)
         && let Some(g) = p.graphics.as_deref()
         && g.takes_quad_mask()
@@ -1379,8 +1491,23 @@ fn listed() {
         let list_bytes = super::created::list_bytes();
         let mut states = super::created::GraphicsStates::default();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let warm_only = warm_drawn_only_active();
+        let drawn = drawn_set();
+        let bakes = bake_shorts();
+        let [mut queued, mut variants, mut without_shader, mut undrawn] = [0u64; 4];
         super::created::visit_listed(&list_bytes, |listed| {
+            // With `LARP_WARM_DRAWN_ONLY` the key is made before the shaders
+            // are resolved: an undrawn pipeline is not resolved at all, which
+            // is most of the ~82k the full list holds.
+            if warm_only {
+                let key = listed.key_cached(&mut states);
+                let computes = matches!(listed.shaders(), [("compute", _)]);
+                let lasting = computes || listed.shaders().iter().any(|&(_, short)| bakes.contains(&short));
+                if !should_prewarm(computes, lasting, false, &key, drawn, Some(&with_variant)) {
+                    undrawn += 1;
+                    return;
+                }
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders()
                 .iter()
@@ -1415,8 +1542,9 @@ fn listed() {
             }
         });
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + without_shader + undrawn,
             queued,
+            undrawn,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -2555,5 +2683,58 @@ mod drop_window_tests {
             assert!(headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES, "{headroom} is not above the resume line");
         }
         assert!(DRAWN_RESUME_COMMIT_HEADROOM_BYTES >= 5 << 30);
+    }
+}
+#[cfg(test)]
+mod warm_tests {
+    use super::{parse_warm_drawn_only, should_prewarm, warm_only_applies};
+    use std::collections::HashSet;
+
+    fn set(keys: &[&str]) -> HashSet<String> {
+        keys.iter().map(|k| (*k).to_owned()).collect()
+    }
+
+    /// `LARP_WARM_DRAWN_ONLY` is off unless it is set to one of its words.
+    #[test]
+    fn the_drawn_only_warmup_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+            assert!(!parse_warm_drawn_only(off), "{off:?} leaves the full warmup");
+        }
+        for on in ["1", "on", "true", "yes", " ON ", "Yes", "\t1\n"] {
+            assert!(parse_warm_drawn_only(Some(on)), "{on:?} asks for the drawn only");
+        }
+    }
+
+    /// Without a drawn list (a first run) the narrowing does not apply: the
+    /// full warmup runs, as before, instead of a cold boot.
+    #[test]
+    fn an_empty_drawn_list_warms_everything() {
+        assert!(!warm_only_applies(true, true), "asked for, but nothing drawn yet");
+        assert!(!warm_only_applies(false, false), "not asked for");
+        assert!(warm_only_applies(true, false), "asked for, with a list");
+    }
+
+    /// What the narrowed warmup keeps: the computes and the lasting ones
+    /// (never in the drawn list), the world's load, the drawn keys, and the
+    /// bases of the quad mask variants an earlier run asked for.
+    #[test]
+    fn the_narrowed_warmup_keeps_computes_bakes_drawn_and_quad_bases() {
+        let drawn = set(&["drawn-one", "drawn-two"]);
+        let quads = set(&["base-of-a-variant"]);
+        // A compute: warmed (and never in the drawn list).
+        assert!(should_prewarm(true, true, false, "any-compute", &drawn, Some(&quads)));
+        // A lasting graphics pipeline (a one-time bake): warmed.
+        assert!(should_prewarm(false, true, false, "any-bake", &drawn, Some(&quads)));
+        // Kept for the world's load: warmed, `LARP_KEEP_WORLD_LOAD` compatibility.
+        assert!(should_prewarm(false, false, true, "any-world", &drawn, Some(&quads)));
+        // Drawn before: warmed.
+        assert!(should_prewarm(false, false, false, "drawn-one", &drawn, Some(&quads)));
+        // The base of a quad mask variant an earlier run asked for: warmed so
+        // the variant has its base.
+        assert!(should_prewarm(false, false, false, "base-of-a-variant", &drawn, Some(&quads)));
+        // A graphics pipeline nothing of this kind needs: not warmed.
+        assert!(!should_prewarm(false, false, false, "never-drawn", &drawn, Some(&quads)));
+        // (Without the quad bases at all, the same holds.)
+        assert!(!should_prewarm(false, false, false, "base-of-a-variant", &drawn, None));
     }
 }
