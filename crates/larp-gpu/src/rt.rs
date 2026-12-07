@@ -3501,13 +3501,19 @@ fn give_sizes(
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
+    // The host copies the copies below wrote, each once, for their UAV
+    // barrier (the set is exactly what this list wrote: nothing else may be
+    // ordered there).
+    let mut written: Vec<ID3D12Resource> = Vec::new();
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
+        // (No UAV barrier of its own: the builds' barrier above is the last
+        // GPU command before this, `shown_built` is CPU-side, and this
+        // function is called from there alone. The transition is what the
+        // copies below read through.)
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list
+                .ResourceBarrier(&[transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         }
         l.keep(&post.resource);
     }
@@ -3551,10 +3557,20 @@ fn give_sizes(
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+            // The copy wrote this host copy: a UAV barrier names it, once,
+            // for what the list does after the copies (no NULL barrier, whose
+            // writes it could not order).
+            if !written.iter().any(|w: &ID3D12Resource| w.as_raw() == copy.buffer.as_raw()) {
+                written.push(copy.buffer.clone());
+            }
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !written.is_empty() {
+        // SAFETY: an open list; the buffers written above are named, and the
+        // list holds their copies (`refresh`).
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = written.iter().map(uav_barrier_for).collect();
+        unsafe { l.list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

@@ -7286,10 +7286,13 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // The copies below write these copies' buffers: a UAV barrier
+                // names each once, instead of a NULL one that drains every SM
+                // for a set we know.
+                let writes: Vec<D3D12_RESOURCE_BARRIER> = unique_barriers(owned.iter().map(|send| &send.copy.buffer));
+                if !writes.is_empty() {
+                    list.ResourceBarrier(&writes);
+                }
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -7365,8 +7368,12 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                // What shaders of submissions before wrote, first: named
+                // resource by resource, each once.
+                let writes: Vec<D3D12_RESOURCE_BARRIER> = unique_barriers(owned.iter().map(|send| &send.copy.buffer));
+                if !writes.is_empty() {
+                    list.ResourceBarrier(&writes);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8514,17 +8521,21 @@ impl Host {
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
                     // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
+                    // to slots in the PC's memory. The compare wrote the
+                    // flags' buffer and, where it stores, the pieces' hashes
+                    // of each compared copy: those, each once, are what the
+                    // fetch reads behind.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        let mut wrote: Vec<ID3D12Resource> = vec![work.differs.0.clone()];
+                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                            if let Some((_, Some(before), _)) = r.shadow.card_sides()
+                                && !wrote.iter().any(|w| w.as_raw() == before.as_raw())
+                            {
+                                wrote.push(before.clone());
+                            }
+                        }
+                        let writes: Vec<D3D12_RESOURCE_BARRIER> = wrote.iter().map(uav_barrier_for).collect();
+                        list.ResourceBarrier(&writes);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -11435,10 +11446,19 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What the flights' shaders wrote to the copies these read,
+                // named: each copy below reads one `shadow.buffer`, and the
+                // buffer a shader wrote is the one the copy reads.
+                let mut sources: Vec<ID3D12Resource> = Vec::new();
+                for (_, _, shadow, _, _) in &fills {
+                    if !sources.iter().any(|s| s.as_raw() == shadow.buffer.as_raw()) {
+                        sources.push(shadow.buffer.clone());
+                    }
+                }
+                if !sources.is_empty() {
+                    let writes: Vec<D3D12_RESOURCE_BARRIER> = sources.iter().map(uav_barrier_for).collect();
+                    list.ResourceBarrier(&writes);
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -11732,11 +11752,9 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // What shaders of this list wrote to the copy before, first: the
+            // one buffer this copy reads, named.
+            self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -15917,6 +15935,38 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// A UAV barrier naming `resource`: its UAV writes are ordered before what
+/// the list does next, and no other resource's are touched (a NULL UAV
+/// barrier drains every SM's warps for a set we know).
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(&resource) },
+            }),
+        },
+    }
+}
+
+/// [`uav_barrier_for`] of each of `buffers`, each resource once: naming the
+/// same bytes twice would only drain the SMs again.
+fn unique_barriers<'a>(buffers: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut out = Vec::new();
+    for buffer in buffers {
+        let raw = buffer.as_raw();
+        if seen.contains(&raw) {
+            continue;
+        }
+        seen.push(raw);
+        out.push(uav_barrier_for(buffer));
+    }
+    out
 }
 
 pub(crate) fn transition(
