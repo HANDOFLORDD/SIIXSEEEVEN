@@ -492,6 +492,9 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 
 struct Lower<'a> {
     s: Shader,
+    /// A `Target::Depth` export (`SV_Depth`): the pixel shader's output is read back by the
+    /// host's depth test, so no float transform of [`Lower::fast_float_bits`] may change it.
+    has_depth_export: bool,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
@@ -549,8 +552,7 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
-    /// The handle and first byte of a table's constant view
-    /// ([`Self::table_constants`]), by block and descriptor load.
+    /// The handle and first byte of a table's constant view    /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
@@ -2312,12 +2314,90 @@ pub fn host_float_bits() -> u32 {
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Every bit of the Ampere fast-shader pass (`LARP_FAST_SHADER=1`).
+const FAST_SHADER_BITS: u32 = 0b1_1111;
+
+/// [`fast_shader_bits`] as a shader may take it: none for one that exports depth
+/// (`SV_Depth`), whose value the host reads back and no float transform may move.
+/// (Bit 0 is integer and may go regardless: the caller decides on the bit.)
+pub(crate) fn float_bits(has_depth_export: bool, bits: u32) -> u32 {
+    if has_depth_export { 0 } else { bits }
+}
+
+/// The `dx.op.ternary.i32` opcode of a signed (`Ibfe`, 51) or unsigned (`Ubfe`, 52)
+/// bit-field extract.
+pub(crate) fn bfe_opcode(signed: bool) -> u32 {
+    if signed { 51 } else { 52 }
+}
+
+/// The LLVM fast-math flags of `v_rcp_f32`'s division under `bits`
+/// (`0x10`: `AllowReciprocal`; `0`: the strict division as before).
+pub(crate) fn rcp_flags(bits: u32) -> u8 {
+    if bits & 2 != 0 { 0x10 } else { 0 }
+}
+
+/// Whether the round-to-nearest `f16` conversion takes the host's own instruction
+/// (`dx.op.legacyF32ToF16`) under `bits`. The round-toward-zero arm never does: only the
+/// nearest arm is known to match the hardware's (the conversion of a NaN in particular).
+pub(crate) fn f16_native(bits: u32, rtz: bool) -> bool {
+    !rtz && bits & 4 != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAST_SHADER_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_fast_shader_bits(bits: Option<u32>) -> Option<u32> {
+    TEST_FAST_SHADER_BITS.replace(bits)
+}
+
+/// `LARP_FAST_SHADER`'s bitmask: `0` (off, the default), `1`/`on`/`true`/`yes`
+/// for every transform ([`FAST_SHADER_BITS`]), or a numeric mask `1..=31`.
+/// A value it cannot read is `0`: the pass is opt-in and stays strict.
+pub(crate) fn parse_fast_shader_bits(raw: Option<&str>) -> u32 {
+    let Some(raw) = raw else { return 0 };
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") {
+        return FAST_SHADER_BITS;
+    }
+    if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+        return 0;
+    }
+    s.parse::<u32>().map(|b| b & FAST_SHADER_BITS).unwrap_or(0)
+}
+
+/// Bitmask of the Ampere fast-shader transforms a shader may take
+/// (`LARP_FAST_SHADER`), `0` (off) unless asked for:
+///
+/// - bit 0 (`1`): native `dx.op.ternary` `Ibfe`/`Ubfe` for `v_bfe_u32`/`v_bfe_i32`;
+/// - bit 1 (`2`): `v_rcp_f32`'s division with `AllowReciprocal` (a host `MUFU.RCP`);
+/// - bit 2 (`4`): native `dx.op.legacyF32ToF16` for the round-to-nearest `f16` conversion;
+/// - bit 3 (`8`): `nsz` float identities (`x + 0.0`, `x * 1.0`, `x / 1.0`, ...) in the
+///   module's clean-up ([`super::bitcode::opt`]);
+/// - bit 4 (`16`): the three-operand `med3`, which already lowers to DXIL `FMin`/`FMax`
+///   (nothing to do; kept so the bitmask reads as one bit per transform).
+///
+/// Shaders that export depth (`Target::Depth`) and the ray-tracing intersection code
+/// never take a float bit ([`Lower::fast_float_bits`]).
+pub fn fast_shader_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FAST_SHADER_BITS.get() {
+        return bits & FAST_SHADER_BITS;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_fast_shader_bits(std::env::var("LARP_FAST_SHADER").ok().as_deref()))
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
-    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
+    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -2735,6 +2815,13 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
 }
 
 impl<'a> Lower<'a> {
+    /// The float bits of [`fast_shader_bits`] this shader may take: none for a pixel shader
+    /// that exports depth (`SV_Depth`), whose value the host's depth test reads back and no
+    /// float transform may move.
+    fn fast_float_bits(&self) -> u32 {
+        float_bits(self.has_depth_export, fast_shader_bits())
+    }
+
     fn new(
         x: &'a Parts<'a>,
         fixed: &'a Fixed<'a>,
@@ -3022,8 +3109,13 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let has_depth_export = x.io.exports.iter().any(|e| e.target == Target::Depth);
+        // The module's clean-up (`nsz` identities, bit 3) reads this: depth-exporting
+        // shaders keep every float operation exactly as the console wrote it.
+        s.m.fast = float_bits(has_depth_export, fast_shader_bits());
         Lower {
             s,
+            has_depth_export,
             x,
             bad,
             lane_fail: HashMap::new(),
@@ -5045,6 +5137,17 @@ impl<'a> Lower<'a> {
         )
     }
 
+    fn ternary_i32(&mut self, op: u32, a: V, b: V, c: V) -> V {
+        self.s.op(
+            self.cur,
+            "tertiary.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            op,
+            &[a, b, c],
+        )
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
@@ -5099,6 +5202,19 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if f16_native(self.fast_float_bits(), rtz) {
+            // The host's own conversion to the nearest even half
+            // (`dx.op.legacyF32ToF16`, 130): the low 16 bits of its `i32` are the half.
+            let b = self.s.op(
+                self.cur,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[f],
+            );
+            return b;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5176,6 +5292,14 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        if self.fast_float_bits() & 1 != 0 {
+            // The host's own bit-field extract (`dx.op.ternary.i32`, `Ibfe` 51 / `Ubfe` 52),
+            // its operands `(width, offset, base)` as RDNA2's `v_bfe_{i,u}32 (base, offset,
+            // width)`: both take the low five bits of offset and width, a width of 0 is 0,
+            // and a signed field runs from bit 31 of the 32-bit result as the hardware's
+            // does. (Bit 0 is integer: it may go even in a depth-exporting shader.)
+            return self.ternary_i32(bfe_opcode(signed), width, off, a);
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -10822,7 +10946,14 @@ impl<'a> Lower<'a> {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                // Bit 1: `AllowReciprocal` on the division, so the host may answer it with
+                // its own single-instruction reciprocal (`MUFU.RCP`) instead of the IEEE
+                // Newton-Raphson sequence. The opcode is the division the strict path uses.
+                let r = if rcp_flags(self.fast_float_bits()) != 0 {
+                    self.s.m.bin_fast(c, Bin::SDiv, one, a, 0x10)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -15926,5 +16057,78 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod fast_shader_tests {
+    use super::{bfe_opcode, f16_native, float_bits, parse_fast_shader_bits, rcp_flags};
+
+    /// `LARP_FAST_SHADER`: off unless asked for, every transform for `1`/`on`, and a
+    /// numeric mask for the rest (so one transform can be bisected without a rebuild).
+    #[test]
+    fn the_fast_shader_switch_is_off_unless_asked_for() {
+        assert_eq!(parse_fast_shader_bits(None), 0);
+        for off in ["", "  ", "0", "off", "OFF", "false", "no", " maybe"] {
+            assert_eq!(parse_fast_shader_bits(Some(off)), 0, "{off:?} is off");
+        }
+        for all in ["1", "on", "ON", "true", " yes "] {
+            assert_eq!(parse_fast_shader_bits(Some(all)), 31, "{all:?} is every transform");
+        }
+        // (a numeric mask, its bits past the fifth dropped)
+        assert_eq!(parse_fast_shader_bits(Some("3")), 3);
+        assert_eq!(parse_fast_shader_bits(Some("2")), 2);
+        assert_eq!(parse_fast_shader_bits(Some("16")), 16);
+        assert_eq!(parse_fast_shader_bits(Some("255")), 31);
+        assert_eq!(parse_fast_shader_bits(Some("-1")), 0);
+    }
+
+    /// A pixel shader that exports depth takes no float transform: the host's depth test
+    /// reads its value back.
+    #[test]
+    fn a_depth_exporting_shader_takes_no_float_bit() {
+        assert_eq!(float_bits(true, 31), 0);
+        assert_eq!(float_bits(false, 31), 31);
+        assert_eq!(float_bits(false, 0), 0);
+    }
+
+    /// The native bit-field extract's opcodes: `Ibfe` 51 (signed), `Ubfe` 52 (unsigned).
+    #[test]
+    fn the_bit_field_extract_picks_ibfe_or_ubfe() {
+        assert_eq!(bfe_opcode(true), 51);
+        assert_eq!(bfe_opcode(false), 52);
+    }
+
+    /// `AllowReciprocal` on `v_rcp_f32`'s division is bit 1 only.
+    #[test]
+    fn the_reciprocal_flag_is_bit_1() {
+        assert_eq!(rcp_flags(0), 0);
+        assert_eq!(rcp_flags(1), 0);
+        assert_eq!(rcp_flags(2), 0x10);
+        assert_eq!(rcp_flags(31), 0x10);
+    }
+
+    /// The native `f16` conversion is bit 2 on the round-to-nearest arm only: the
+    /// round-toward-zero arm keeps the exact software path.
+    #[test]
+    fn the_native_half_conversion_leaves_the_rtz_arm_alone() {
+        assert!(!f16_native(0, false));
+        assert!(!f16_native(0, true));
+        assert!(f16_native(4, false));
+        assert!(!f16_native(4, true), "round toward zero stays exact");
+        assert!(f16_native(31, false));
+    }
+
+    /// The ray-tracing intersection code never reads the switch, so it can never emit a
+    /// fast-math flag (`fmf = 0` strictly).
+    #[test]
+    fn the_intersection_code_never_takes_fast_math() {
+        let src = include_str!("intersect.rs");
+        for forbidden in ["fast_shader_bits", "fast_float_bits", "bin_fast"] {
+            assert!(
+                !src.contains(forbidden),
+                "intersect.rs must stay strict: it mentions `{forbidden}`"
+            );
+        }
     }
 }

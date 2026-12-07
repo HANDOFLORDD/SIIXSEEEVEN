@@ -49,7 +49,13 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+    BUILD.get_or_init(|| build_hash(larp_shader::emit::fast_shader_bits()))
+}
+
+/// [`build`]'s hash with the fast-shader bitmask given: the once-lock hands this run's
+/// value (the one a translation was made under), and the isolation test hands two.
+fn build_hash(fast_bits: u32) -> [u8; 32] {
+    {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -75,6 +81,10 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // The Ampere fast-shader pass (`LARP_FAST_SHADER`), bitmask for bitmask: a
+        // run with it on must never be served the strict translations of a run with
+        // it off (or of another bitmask).
+        hash.update(&fast_bits.to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -89,7 +99,7 @@ fn build() -> &'static [u8; 32] {
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
-    })
+    }
 }
 
 /// The translation of a console shader container, from the cache when
@@ -463,4 +473,20 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+mod fast_shader_tests {
+    use super::build_hash;
+
+    /// `LARP_FAST_SHADER` bitmask for bitmask: a run with the pass on (or on another
+    /// mask, for a bisect) gets its own shader cache, never the strict translations.
+    #[test]
+    fn the_fast_shader_bitmask_has_its_own_cache() {
+        assert_eq!(build_hash(0), build_hash(0));
+        for bits in [1u32, 2, 4, 8, 16, 31] {
+            assert_ne!(build_hash(0), build_hash(bits), "bits {bits} must have its own cache");
+        }
+        assert_ne!(build_hash(1), build_hash(2), "a single-transform bisect is isolated too");
+    }
 }

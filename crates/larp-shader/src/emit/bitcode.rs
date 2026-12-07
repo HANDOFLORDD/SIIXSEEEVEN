@@ -212,6 +212,8 @@ pub(crate) mod pred {
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
+    /// A binary operation with LLVM fast-math flags (`0x10`: `AllowReciprocal`).
+    BinFast(Bin, V, V, u8),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -296,6 +298,10 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// The Ampere fast-shader bitmask this module is lowered under
+    /// (`LARP_FAST_SHADER`): what the clean-up (`nsz` identities, bit 3) reads. `0` for
+    /// every module not made by the console program's lowering.
+    pub(crate) fast: u32,
 }
 
 impl Module {
@@ -604,6 +610,18 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// A binary operation with LLVM fast-math `flags` (0: [`Module::bin`]).
+    ///
+    /// The flags are the record's fourth operand, which LLVM's bitcode reader takes where a
+    /// record has it (the sizes are checked, not the shape): `dxil.dll` validates such a
+    /// module cleanly (the shader tests run every emitted module through it).
+    pub fn bin_fast(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        if flags == 0 {
+            return self.push(block, ty, Op::Bin(op, a, b));
+        }
+        self.push(block, ty, Op::BinFast(op, a, b, flags))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -1222,6 +1240,7 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::BinFast(op, a, b, flags) => w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*flags)]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1295,6 +1314,10 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
+        Op::BinFast(_, a, b, _) => {
+            f(*a);
+            f(*b);
+        }
         Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
@@ -1313,6 +1336,10 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::BinFast(_, a, b, _) => {
             f(a);
             f(b);
         }

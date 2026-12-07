@@ -3002,4 +3002,95 @@ mod gpu {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+    /// Cycle 3B (`LARP_FAST_SHADER`): each bit changes the emitted DXIL of exactly its own
+    /// lowering, and every module goes through `dxil.dll` (`build_valu_cs` validates).
+    mod fast_shader_tests {
+        use super::*;
+
+        struct ResetFastBits(Option<u32>);
+        impl Drop for ResetFastBits {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_fast_shader_bits(self.0);
+            }
+        }
+
+        fn with_fast_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+            let prev = crate::emit::lower::set_test_fast_shader_bits(Some(bits));
+            let _guard = ResetFastBits(prev);
+            f()
+        }
+
+        const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+            (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        /// VOP3: `(0x35 << 26) | opcode << 16 | vdst`, then the three sources.
+        const fn vop3(opcode: u32, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | (opcode << 16) | (vdst as u32),
+                ((src2 as u32) << 18) | ((src1 as u32) << 9) | (src0 as u32),
+            ]
+        }
+
+        /// `v_bfe_u32` (VOP3 0x148) and `v_bfe_i32` (0x149): native `Ubfe`/`Ibfe` under bit 0.
+        #[test]
+        fn bit_0_makes_the_bit_field_extract_native() {
+            for (opcode, name) in [(0x148u32, "v_bfe_u32"), (0x149, "v_bfe_i32")] {
+                let body = vop3(opcode, 0, vgpr(1), 2, 4);
+                let slow = with_fast_bits(0, || build_valu_cs(&body).dxil);
+                let fast = with_fast_bits(1, || build_valu_cs(&body).dxil);
+                assert_ne!(slow, fast, "bit 0 must lower {name} natively");
+                // (the other bits leave it alone)
+                let other = with_fast_bits(31 & !1, || build_valu_cs(&body).dxil);
+                assert_eq!(slow, other, "{name} must not change under the other bits");
+            }
+        }
+
+        /// `v_rcp_f32` (VOP1 0x02a): the division carries `AllowReciprocal` under bit 1.
+        #[test]
+        fn bit_1_marks_the_reciprocal_division_fast() {
+            let body = [vop1(0x02a, 0, vgpr(1))];
+            let slow = with_fast_bits(0, || build_valu_cs(&body).dxil);
+            let fast = with_fast_bits(2, || build_valu_cs(&body).dxil);
+            assert_ne!(slow, fast, "bit 1 must change v_rcp_f32's division");
+            let other = with_fast_bits(31 & !2, || build_valu_cs(&body).dxil);
+            assert_eq!(slow, other, "v_rcp_f32 must not change under the other bits");
+        }
+
+        /// `v_cvt_f16_f32` (VOP1 0x00a, round to nearest): native `legacyF32ToF16` under
+        /// bit 2; `v_cvt_pkrtz_f16_f32` (VOP2 0x02f, round toward zero) never changes.
+        #[test]
+        fn bit_2_makes_the_nearest_half_conversion_native() {
+            let nearest = [vop1(0x00a, 0, vgpr(1))];
+            let slow = with_fast_bits(0, || build_valu_cs(&nearest).dxil);
+            let fast = with_fast_bits(4, || build_valu_cs(&nearest).dxil);
+            assert_ne!(slow, fast, "bit 2 must lower the nearest conversion natively");
+            let other = with_fast_bits(31 & !4, || build_valu_cs(&nearest).dxil);
+            assert_eq!(slow, other, "the nearest conversion must not change otherwise");
+
+            let rtz = [vop2(0x02f, 0, 2, vgpr(1))];
+            let rtz_slow = with_fast_bits(0, || build_valu_cs(&rtz).dxil);
+            let rtz_fast = with_fast_bits(31, || build_valu_cs(&rtz).dxil);
+            assert_eq!(rtz_slow, rtz_fast, "the round-toward-zero conversion stays exact");
+        }
+
+        /// Nothing else moves: a shader whose operations are not among the pass's (a
+        /// dynamic add and multiply, no constant) is byte-identical under every bit —
+        /// the default stays 100% bit-exact.
+        #[test]
+        fn ordinary_shaders_are_byte_identical_under_every_bit() {
+            const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+                (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+            }
+            let body = [vop2(0x03, 0, 2, vgpr(1)), vop2(0x08, 1, 2, vgpr(1))];
+            let base = with_fast_bits(0, || build_valu_cs(&body).dxil);
+            for bits in [1u32, 2, 4, 8, 16, 31] {
+                assert_eq!(
+                    base,
+                    with_fast_bits(bits, || build_valu_cs(&body).dxil),
+                    "bits {bits} must not move an unrelated shader"
+                );
+            }
+        }
+    }
 }

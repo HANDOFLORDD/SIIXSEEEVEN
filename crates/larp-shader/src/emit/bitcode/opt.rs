@@ -1,4 +1,4 @@
-﻿//! Clean-up of a finished module before it is written: the lowering emits
+//! Clean-up of a finished module before it is written: the lowering emits
 //! one instruction after another as the console code names them, and
 //! nothing stands between it and the driver's compiler. Every pass here is
 //! exact: the module computes the same values and has the same effects for
@@ -408,6 +408,10 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
             *a = f(*a);
             *b = f(*b);
         }
+        Op::BinFast(_, a, b, _) => {
+            *a = f(*a);
+            *b = f(*b);
+        }
         Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => *v = f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             *a = f(*a);
@@ -695,6 +699,30 @@ impl Module {
         Some(self.kf(ty, r.to_bits()))
     }
 
+    /// `x op k` that is `x` itself once `nsz` (no signed zeros, bit 3 of
+    /// `LARP_FAST_SHADER`) lets a signed zero go: `x + 0.0`, `0.0 + x`, `x - 0.0`,
+    /// `x * 1.0`, `1.0 * x`, `x / 1.0`. Without the flag a negative zero or a
+    /// signalling NaN can tell them apart, so they are left as written (the comment
+    /// at [`Module::simplify`]).
+    fn float_identity(&mut self, op: Bin, a: V, b: V) -> Option<V> {
+        if self.fast & 8 == 0 {
+            return None;
+        }
+        let zero = 0.0f32.to_bits();
+        let one = 1.0f32.to_bits();
+        match op {
+            Bin::Add if self.float_bits(b) == Some(zero) => Some(a),
+            Bin::Add if self.float_bits(a) == Some(zero) => Some(b),
+            Bin::Sub if self.float_bits(b) == Some(zero) => Some(a),
+            Bin::Mul if self.float_bits(b) == Some(one) => Some(a),
+            Bin::Mul if self.float_bits(a) == Some(one) => Some(b),
+            // (FDiv is written with UDiv's code: the type says which; `v_rcp_f32`'s
+            // own path writes the division under SDiv's.)
+            Bin::UDiv | Bin::SDiv if self.float_bits(b) == Some(one) => Some(a),
+            _ => None,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -709,6 +737,11 @@ impl Module {
                     && let Some(r) = self.fold_float_bin(op, a, b, ty)
                 {
                     return Some(r);
+                }
+                // `LARP_FAST_SHADER` bit 3 (`nsz`): `x + 0.0`, `x * 1.0` and the like are
+                // `x`, signed zeros aside.
+                if let Some(x) = self.float_identity(op, a, b) {
+                    return Some(x);
                 }
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
@@ -960,6 +993,7 @@ impl Module {
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
+            | Op::BinFast(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
@@ -2193,5 +2227,42 @@ mod merge_tests {
         m.terminate(b1, Term::Ret);
         assert!(!m.merge_blocks(), "its phi keeps it a block of its own");
         assert!(m.blocks[b1].term.is_some());
+    }
+}
+
+#[cfg(test)]
+mod fast_shader_tests {
+    use super::*;
+
+    /// Bit 3 of `LARP_FAST_SHADER` (`nsz`) folds `x + 0.0`, `x - 0.0`, `x * 1.0` and
+    /// `x / 1.0` to `x`, whichever side the constant is on, and nothing without it.
+    #[test]
+    fn the_nsz_identities_fold_only_with_bit_3() {
+        let mut m = Module::default();
+        let x = m.i32(7);
+        let zero = m.f32(0.0f32.to_bits());
+        let neg_zero = m.f32((-0.0f32).to_bits());
+        let one = m.f32(1.0f32.to_bits());
+
+        m.fast = 0;
+        for op in [Bin::Add, Bin::Sub, Bin::Mul, Bin::UDiv, Bin::SDiv] {
+            assert_eq!(m.float_identity(op, x, zero), None, "{op:?} without bit 3");
+            assert_eq!(m.float_identity(op, x, one), None, "{op:?} without bit 3");
+        }
+
+        m.fast = 8;
+        assert_eq!(m.float_identity(Bin::Add, x, zero), Some(x));
+        assert_eq!(m.float_identity(Bin::Add, zero, x), Some(x));
+        assert_eq!(m.float_identity(Bin::Sub, x, zero), Some(x));
+        assert_eq!(m.float_identity(Bin::Mul, x, one), Some(x));
+        assert_eq!(m.float_identity(Bin::Mul, one, x), Some(x));
+        assert_eq!(m.float_identity(Bin::UDiv, x, one), Some(x));
+        assert_eq!(m.float_identity(Bin::SDiv, x, one), Some(x));
+        // (a signed zero is not the identity; `x - one` is not `x`)
+        assert_eq!(m.float_identity(Bin::Add, x, neg_zero), None);
+        assert_eq!(m.float_identity(Bin::Sub, x, one), None);
+        // (the other bits alone change nothing)
+        m.fast = 31 & !8;
+        assert_eq!(m.float_identity(Bin::Add, x, zero), None);
     }
 }
