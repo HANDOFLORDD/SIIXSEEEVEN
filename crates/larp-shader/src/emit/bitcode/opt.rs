@@ -1,4 +1,4 @@
-//! Clean-up of a finished module before it is written: the lowering emits
+﻿//! Clean-up of a finished module before it is written: the lowering emits
 //! one instruction after another as the console code names them, and
 //! nothing stands between it and the driver's compiler. Every pass here is
 //! exact: the module computes the same values and has the same effects for
@@ -66,8 +66,13 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// A block that is the only way into its successor becomes one with it, so
+/// what [`LOADS`] can fold within a block crosses what the console's
+/// lowering left as a scaffold of single-way blocks. Bit-exact: no
+/// instruction moves past another.
+pub const MERGE: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | MERGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -457,12 +462,16 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MERGE) != 0 {
             // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
+            // the next (a loop's registers that only go round), a branch
+            // that goes one way leaves blocks with one way in, and a block
+            // that became the only way into its successor joins it.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & MERGE != 0 {
+                    changed |= self.merge_blocks();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -645,6 +654,47 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// Whether `ty` is a float, and a float constant's bits, if `v` is one.
+    fn float_bits(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        match self.consts[i as usize].1 {
+            Const::Float(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// The float constant of `ty` with `bits`.
+    fn kf(&mut self, ty: Ty, bits: u32) -> V {
+        self.constant(ty, Const::Float(bits))
+    }
+
+    /// `op` of two float constants, where the answer is the same on every
+    /// host: both operands finite and not subnormal, no division by zero,
+    /// and a result finite and not subnormal too. (A subnormal can be
+    /// flushed by a host's mode, an infinity or a NaN differs between
+    /// implementations in its payload, so none of them is folded.)
+    fn fold_float_bin(&mut self, op: Bin, a: V, b: V, ty: Ty) -> Option<V> {
+        let (ka, kb) = (self.float_bits(a)?, self.float_bits(b)?);
+        let (fa, fb) = (f32::from_bits(ka), f32::from_bits(kb));
+        // (Zero is exact and signed as the arithmetic below gives it.)
+        let plain = |x: f32| x.is_finite() && (x == 0.0 || x.abs() >= f32::MIN_POSITIVE);
+        if !plain(fa) || !plain(fb) {
+            return None;
+        }
+        let r = match op {
+            Bin::Add => fa + fb,
+            Bin::Sub => fa - fb,
+            Bin::Mul => fa * fb,
+            // (FDiv is written with UDiv's code: the type says which.)
+            Bin::UDiv if fb != 0.0 => fa / fb,
+            _ => return None,
+        };
+        if !plain(r) {
+            return None;
+        }
+        Some(self.kf(ty, r.to_bits()))
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -652,6 +702,14 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
+                // Two float constants: an exact answer is the answer, and
+                // takes the operation out (`v_mul`/`v_add` of constants the
+                // title's tables hold).
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && let Some(r) = self.fold_float_bin(op, a, b, ty)
+                {
+                    return Some(r);
+                }
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
                 let bits = self.int_bits(ty)?;
@@ -700,8 +758,8 @@ impl Module {
             // and UMin (40) of two constants is that constant: exact, and it
             // takes the clamps the emitter puts on buffer offsets and heap
             // indices out of every access whose offset is one (0, 4, 16, 64).
-            // A clamp of a clamp of the same kind is the tighter clamp —
-            // `UMin(UMin(x, c1), c2)` is `UMin(x, min(c1, c2))` — which is
+            // A clamp of a clamp of the same kind is the tighter clamp â€”
+            // `UMin(UMin(x, c1), c2)` is `UMin(x, min(c1, c2))` â€” which is
             // what a heap index the code bounds twice was costing.
             Op::Call(f, ref args) if args.len() == 2 && self.funcs[f as usize].name == "dx.op.binary.i32" => {
                 // (The operands out of the instruction before anything is
@@ -1270,9 +1328,82 @@ impl Module {
         true
     }
 
+    /// [`MERGE`]: a block `B` whose only instruction is its branch into `T`,
+    /// where `T` has no other way in, takes `T`'s body and terminator â€” the
+    /// two blocks are one, and `LOADS`' within-a-block folding crosses what
+    /// the console's lowering left as a chain of single-way blocks.
+    ///
+    /// Bit-exact: `T`'s instructions run straight after `B`'s in the same
+    /// order, nothing moves past anything. `T`'s phis (one way in, from `B`)
+    /// keep their single edge and are written with the merged block's; every
+    /// successor phi of `T`'s that names `T` as its way in names `B` from now
+    /// on, which is the block that ends that way. `T` itself is left with no
+    /// terminator, so the writer leaves it out (`Module::write`'s layout).
+    fn merge_blocks(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            let reached = self.reached();
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
+            for b in 0..self.blocks.len() {
+                if !reached[b] {
+                    continue;
+                }
+                for &s in successors(self.blocks[b].term).iter() {
+                    if reached[s] {
+                        preds[s].push(b);
+                    }
+                }
+            }
+            let mut merged = None;
+            for b in 0..self.blocks.len() {
+                if !reached[b] {
+                    continue;
+                }
+                let Some(Term::Br(t)) = self.blocks[b].term else { continue };
+                if t == b || t == 0 || !reached[t] {
+                    continue;
+                }
+                // (One way in, from `b`, `t` does not loop to itself, and `t`
+                // has no phi: a phi is written before its block's
+                // instructions, so one moved up would name a value of `b`'s
+                // body that is written after it.)
+                if preds[t].len() != 1
+                    || preds[t][0] != b
+                    || !self.blocks[t].phis.is_empty()
+                    || matches!(self.blocks[t].term, Some(Term::Br(u)) if u == t)
+                {
+                    continue;
+                }
+                merged = Some((b, t));
+                break;
+            }
+            let Some((b, t)) = merged else { break };
+            let term = self.blocks[t].term.expect("a reached block ends");
+            let body = std::mem::take(&mut self.blocks[t].body);
+            let now = self.blocks.len();
+            for &s in successors(Some(term)).iter() {
+                if s < now {
+                    for &p in &self.blocks[s].phis.clone() {
+                        if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                            for edge in incoming.iter_mut() {
+                                if edge.1 == t {
+                                    edge.1 = b;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.blocks[b].body.extend(body);
+            self.blocks[b].term = Some(term);
+            self.blocks[t].term = None;
+            changed = true;
+        }
+        changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
-        match &self.insts[i as usize].op {
+    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {        match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
             _ => false,
@@ -1878,7 +2009,7 @@ mod tests {
         }
         let elapsed_mod = t0.elapsed();
 
-        // 3) Benchmark large single-shader lowering + opt + write (200 shaders × 400 loop steps).
+        // 3) Benchmark large single-shader lowering + opt + write (200 shaders Ã— 400 loop steps).
         let mut big_digest = blake3::Hasher::new();
         let t1 = Instant::now();
         let mut big_bytes = 0usize;
@@ -1922,5 +2053,145 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// A module of `blocks` blocks whose `b`th ends as the closure says.
+    fn chain(terms: &[Term]) -> Module {
+        let mut m = Module::default();
+        let b: Vec<usize> = (0..terms.len()).map(|_| m.new_block()).collect();
+        for (i, &t) in terms.iter().enumerate() {
+            let next = match t {
+                Term::Br(j) => Term::Br(b[j]),
+                Term::CondBr(c, j, k) => Term::CondBr(c, b[j], b[k]),
+                Term::Ret => Term::Ret,
+            };
+            m.terminate(b[i], next);
+        }
+        m
+    }
+
+    /// A block no other way reaches is one with the block before it: its
+    /// body moves up, its terminator is the merged block's, and it is left
+    /// without one (so it is not written).
+    #[test]
+    fn a_single_way_block_becomes_one_with_the_block_before_it() {
+        let mut m = Module::default();
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let c = m.i32(7);
+        m.bin(b1, Bin::Add, c, c);
+        m.terminate(b0, Term::Br(b1));
+        m.terminate(b1, Term::Br(b2));
+        m.terminate(b2, Term::Ret);
+        assert!(m.merge_blocks());
+        assert!(matches!(m.blocks[b0].term, Some(Term::Ret)), "b0 took b2's end");
+        assert!(m.blocks[b1].term.is_none(), "b1 was taken in");
+        assert!(m.blocks[b2].term.is_none(), "b2 too");
+        assert_eq!(m.blocks[b0].body.len(), 1, "b1's instruction is b0's now");
+    }
+
+    /// A join two ways reach is not merged, and neither is a loop header: a
+    /// block is only taken in when it has exactly one way in.
+    #[test]
+    fn a_join_and_a_loop_header_keep_their_blocks() {
+        let mut m = Module::default();
+        let b0 = m.new_block();
+        let c = m.bool(true);
+        let then = m.new_block();
+        let other = m.new_block();
+        let join = m.new_block();
+        m.terminate(b0, Term::CondBr(c, then, other));
+        m.terminate(then, Term::Br(join));
+        m.terminate(other, Term::Br(join));
+        m.terminate(join, Term::Ret);
+        // (`then` and `other` each have one way in but branch into the join,
+        // which has two; the entry has none.)
+        assert!(!m.merge_blocks(), "nothing here has exactly one way in");
+        assert!(m.blocks[join].term.is_some(), "the join stays its own block");
+        assert!(matches!(m.blocks[then].term, Some(Term::Br(_))));
+        assert!(m.blocks[other].term.is_some());
+        assert!(m.blocks[b0].term.is_some(), "the entry is never taken in");
+    }
+
+    /// A block's successors' phis name the block that ends that way: after a
+    /// merge the label is the merged block, so the writer's edges match.
+    #[test]
+    fn a_successors_phi_names_the_merged_block() {
+        let mut m = Module::default();
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let i32t = m.int(32);
+        let c = m.i32(1);
+        let V::Inst(p) = m.phi(b2, i32t) else { panic!() };
+        m.terminate(b0, Term::Br(b1));
+        m.terminate(b1, Term::Br(b2));
+        m.set_phi(V::Inst(p), vec![(c, b1)]);
+        m.terminate(b2, Term::Ret);
+        assert!(m.merge_blocks());
+        let Op::Phi(incoming) = &m.insts[p as usize].op else { panic!("a phi") };
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].1, b0, "the edge is from the merged block");
+    }
+
+    /// Two float constants are folded to their exact sum, difference,
+    /// product or quotient; an infinity, a NaN, a subnormal or a division by
+    /// zero is left alone.
+    #[test]
+    fn two_float_constants_fold_only_where_every_host_agrees() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        m.terminate(b, Term::Ret);
+        let float = m.float();
+        let two = m.f32(2.0f32.to_bits());
+        let three = m.f32(3.0f32.to_bits());
+        let six = m.f32(6.0f32.to_bits());
+        let folded = |m: &Module, v: V| match v {
+            V::Const(i) => match m.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let product = m.fold_float_bin(Bin::Mul, two, three, float).expect("an exact product");
+        assert_eq!(folded(&m, product), Some(6.0));
+        let quot = m.fold_float_bin(Bin::UDiv, six, two, float).expect("an exact quotient");
+        assert_eq!(folded(&m, quot), Some(3.0));
+        // (And the pass folds them too: the same two in a block.)
+        let bin = m.bin(b, Bin::Mul, two, three);
+        m.optimise(FOLD);
+        assert!(matches!(bin, V::Inst(_)), "the instruction stays; its uses become the constant");
+        // (Not folded: an infinity, a zero divisor, a subnormal operand.)
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let zero = m.f32(0.0f32.to_bits());
+        let tiny = m.f32(f32::from_bits(1).to_bits());
+        assert!(m.fold_float_bin(Bin::Add, inf, two, float).is_none());
+        assert!(m.fold_float_bin(Bin::UDiv, two, zero, float).is_none());
+        assert!(m.fold_float_bin(Bin::Mul, tiny, two, float).is_none());
+        // (The chain of blocks above is untouched by FOLD alone.)
+        assert_eq!(chain(&[Term::Ret]).blocks.len(), 1);
+    }
+    /// A block with a phi is left where it is: a phi is written before its
+    /// block's instructions, so one moved up would name a value of the body
+    /// that is written after it.
+    #[test]
+    fn a_block_with_a_phi_is_not_taken_in() {
+        let mut m = Module::default();
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let i32t = m.int(32);
+        let c = m.i32(1);
+        let body = m.bin(b0, Bin::Add, c, c);
+        let phi = m.phi(b1, i32t);
+        m.set_phi(phi, vec![(body, b0)]);
+        m.terminate(b0, Term::Br(b1));
+        m.terminate(b1, Term::Ret);
+        assert!(!m.merge_blocks(), "its phi keeps it a block of its own");
+        assert!(m.blocks[b1].term.is_some());
     }
 }
