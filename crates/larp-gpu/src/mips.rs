@@ -596,8 +596,8 @@ pub(crate) fn budget() -> u64 {
 pub(crate) const WARMUP_PRESENTS: u64 = 120;
 
 /// Milliseconds a frame's mip changes may spend on the submitting thread
-/// unless told otherwise (`LARP_MIP_TIME_BUDGET_MS`).
-const DEFAULT_TIME_BUDGET_MS: u64 = 8;
+/// unless told otherwise (`LARP_MIP_TIME_BUDGET_MS`, `0`: opt-in off by default).
+const DEFAULT_TIME_BUDGET_MS: u64 = 0;
 
 /// The largest `LARP_MIP_TIME_BUDGET_MS` honoured (a second: past it the
 /// bound is no bound worth having).
@@ -3179,20 +3179,20 @@ mod budget_tests {
         }
     }
 
-    /// `LARP_MIP_TIME_BUDGET_MS`: eight milliseconds unless it says otherwise,
+    /// `LARP_MIP_TIME_BUDGET_MS`: opt-in (`0` unless set to a positive ms),
     /// zero for no bound, the default for a value it cannot read.
     #[test]
     fn the_wall_clock_budget_is_eight_milliseconds_unless_told_otherwise() {
-        assert_eq!(parse_time_budget_ms(None), 8);
-        assert_eq!(parse_time_budget_ms(Some("")), 8);
-        assert_eq!(parse_time_budget_ms(Some("   ")), 8);
+        assert_eq!(parse_time_budget_ms(None), 0);
+        assert_eq!(parse_time_budget_ms(Some("")), 0);
+        assert_eq!(parse_time_budget_ms(Some("   ")), 0);
         for off in ["0", "off", "OFF", "false", "no", " Off "] {
             assert_eq!(parse_time_budget_ms(Some(off)), 0, "{off:?} is no bound");
         }
         assert_eq!(parse_time_budget_ms(Some("12")), 12);
         assert_eq!(parse_time_budget_ms(Some(" 4 ")), 4);
         for bad in ["lots", "-4", "8.5", "0x10"] {
-            assert_eq!(parse_time_budget_ms(Some(bad)), 8, "{bad:?} is the default");
+            assert_eq!(parse_time_budget_ms(Some(bad)), 0, "{bad:?} is the default");
         }
         // (past a second the bound is no bound worth having)
         assert_eq!(parse_time_budget_ms(Some("99999")), 1000);
