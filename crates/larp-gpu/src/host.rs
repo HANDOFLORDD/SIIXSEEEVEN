@@ -15947,7 +15947,10 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(&resource) },
+                // (`resource` is the interface, whose bytes are the COM
+                // pointer: `&resource` would copy the address of this
+                // parameter instead, which D3D12 refuses.)
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }
@@ -16951,5 +16954,61 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+}
+#[cfg(test)]
+mod uav_barrier_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    /// The `pResource` a barrier carries, read through its own member: the
+    /// pointer is the bytes of the `ManuallyDrop<Option<ID3D12Resource>>`
+    /// the descriptor holds.
+    fn resource_of(barrier: &D3D12_RESOURCE_BARRIER) -> *mut std::ffi::c_void {
+        // SAFETY: the union's UAV member is the one a UAV barrier was made
+        // with, and a transition's pointer is the same first field.
+        let uav = unsafe { &barrier.Anonymous.UAV };
+        // (`&uav.pResource` is the value's own storage: the interface, whose
+        // bytes are the COM pointer.)
+        unsafe { std::mem::transmute_copy(&uav.pResource) }
+    }
+
+    /// A UAV barrier names the resource itself — the COM pointer — and not
+    /// the address of the reference it was handed: that one D3D12 refuses
+    /// with `E_INVALIDARG` when the list is closed, which is what the first
+    /// readback upload list did.
+    #[test]
+    fn a_uav_barrier_names_the_resource_and_not_its_reference() {
+        let fake = 0x1234_5678usize as *mut std::ffi::c_void;
+        // SAFETY: a fake interface pointer: taken by value, never called and
+        // never released (the value is forgotten below).
+        let resource: ID3D12Resource = unsafe { ID3D12Resource::from_raw(fake) };
+        let barrier = uav_barrier_for(&resource);
+        assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV, "a UAV barrier");
+        let named = resource_of(&barrier);
+        assert_eq!(named, fake, "the barrier names the resource");
+        // (The same pointer the transition barrier carries, so the two agree
+        // on the interface's layout.)
+        let moved = transition(&resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        assert_eq!(resource_of(&moved), named);
+        // (And what the interface reports; `as_raw` is the same pointer.)
+        assert_eq!(resource.as_raw(), named);
+        std::mem::forget(resource);
+    }
+
+    /// Every barrier the helpers make for a list of buffers names each of
+    /// them, each once: no stack address can slip in among them.
+    #[test]
+    fn unique_barriers_name_each_buffer_once() {
+        let first = 0x1111_2222usize as *mut std::ffi::c_void;
+        let second = 0x3333_4444usize as *mut std::ffi::c_void;
+        // SAFETY: fake interface pointers, forgotten below.
+        let (a, b) = unsafe { (ID3D12Resource::from_raw(first), ID3D12Resource::from_raw(second)) };
+        let barriers = unique_barriers([&a, &b, &a]);
+        assert_eq!(barriers.len(), 2, "one per buffer");
+        assert_eq!(resource_of(&barriers[0]), first);
+        assert_eq!(resource_of(&barriers[1]), second);
+        std::mem::forget(a);
+        std::mem::forget(b);
     }
 }
