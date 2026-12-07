@@ -3454,6 +3454,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        // (Kept: the builds wrote every destination structure, the post-build
+        // buffers and the scratch memory the later builds of this list reuse;
+        // the destinations are title addresses, not the resources `tops` holds,
+        // so a barrier naming them cannot be made complete here.)
         l4.ResourceBarrier(&[uav_barrier()]);
     }
     for (dest, resource, gpu, span, holds) in &tops {

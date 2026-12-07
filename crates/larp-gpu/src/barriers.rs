@@ -565,6 +565,10 @@ pub(crate) struct Read {
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
+    /// Entries of a call that said nothing more than one it kept
+    /// ([`Read::settle`]): exact duplicates, entries [`FULL`] left out,
+    /// and pairs of the same syncs merged.
+    coalesced: u32,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
@@ -604,6 +608,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
+    read.coalesced = 0;
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -686,7 +691,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        stats::add(stats::PASSED, read.kept.len() as u64);
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
         stats::add(stats::CALLS, 1);
@@ -789,6 +793,74 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// The kept entries made the fewest barriers that say as much: an exact
+    /// duplicate of one kept is dropped, a [`FULL`] kept leaves every other
+    /// entry out (its syncs are all before and all after, and its accesses
+    /// any, so it orders everything the others do), and two entries of the
+    /// same two syncs become one naming every access either has, where D3D12
+    /// takes that pair ([`Global::global_takes`]).
+    ///
+    /// A barrier is idempotent, and its accesses before and after are what it
+    /// makes wait and what it flushes: naming more of them orders at least
+    /// what either entry ordered. `orders_indirect` is [`Read::keep`]'s, read
+    /// before any entry is left out.
+    ///
+    /// The title states one buffer as a global barrier per entry
+    /// ([`GROUP_BUFFER`]): a call of 10 to 30 entries of the same pair, or of
+    /// pairs one of which covers the others, was 10 to 30
+    /// `D3D12_GLOBAL_BARRIER`s, each draining the warps and flushing the
+    /// caches of an Ampere card for nothing.
+    fn settle(&mut self) {
+        let before = self.kept.len();
+        if before > 1 {
+            let kept = std::mem::take(&mut self.kept);
+            if kept.contains(&FULL) {
+                self.kept.push(FULL);
+            } else {
+                let mut out: Vec<Global> = Vec::with_capacity(kept.len());
+                let mut seen: std::collections::HashSet<Global> = std::collections::HashSet::with_capacity(kept.len());
+                // The place of the first entry of each pair of syncs.
+                let mut by_sync: std::collections::HashMap<[u32; 2], usize> = std::collections::HashMap::new();
+                for g in kept {
+                    if seen.contains(&g) {
+                        continue;
+                    }
+                    seen.insert(g);
+                    let Some(&i) = by_sync.get(&g.sync) else {
+                        by_sync.insert(g.sync, out.len());
+                        out.push(g);
+                        continue;
+                    };
+                    let merged = Global {
+                        sync: g.sync,
+                        access: [out[i].access[0] | g.access[0], out[i].access[1] | g.access[1]],
+                    };
+                    if merged == out[i] {
+                        // (It names nothing the one kept does not.)
+                        continue;
+                    }
+                    if merged.global_takes() {
+                        seen.remove(&out[i]);
+                        seen.insert(merged);
+                        out[i] = merged;
+                        continue;
+                    }
+                    // (D3D12 takes no one barrier of the two: both kept.)
+                    out.push(g);
+                }
+                self.kept = out;
+            }
+            self.coalesced += (before - self.kept.len()) as u32;
+        }
+        // (The barriers this call records, and those it left out: after the
+        // merges, so the report's count is what the card is given.)
+        #[cfg(feature = "diagnostics")]
+        {
+            stats::add(stats::PASSED, self.kept.len() as u64);
+            stats::add(stats::COALESCED, u64::from(self.coalesced));
+        }
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -879,6 +951,14 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
     };
     let widened = if read.any_access > 0 {
         format!("{widened} ({} given any access: pairs no global barrier takes)", read.any_access)
+    } else {
+        widened
+    };
+    let widened = if read.coalesced > 0 {
+        format!(
+            "{widened} ({} fewer: duplicates, entries FULL leaves out, and pairs of the same syncs merged)",
+            read.coalesced
+        )
     } else {
         widened
     };
@@ -1024,6 +1104,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.settle();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1420,7 +1501,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const COALESCED: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1481,6 +1563,7 @@ pub(crate) mod stats {
             "  title barriers per frame: {:.1} calls ({:.1} with nothing passed to the host, {:.1} with an entry \
              ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
              kept as global barriers ({:.1} of them given any access, their pair being none a global barrier takes), \
+             {:.1} fewer than the entries said (duplicates, FULL's, and pairs of the same syncs merged), \
              dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
              texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
              groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \
@@ -1492,6 +1575,7 @@ pub(crate) mod stats {
             c[TEXTURE_ENTRIES],
             c[PASSED],
             c[ANY_ACCESS],
+            c[COALESCED],
             c[DROPPED_BEFORE],
             c[DROPPED_AFTER],
             c[TEXTURES_PASSED],
@@ -1602,5 +1686,106 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settled(entries: &[Global]) -> Read {
+        let mut read = Read::default();
+        for &g in entries {
+            read.keep(g);
+        }
+        read.settle();
+        read
+    }
+
+    /// A `BarrierX` of 20 entries stating the same pair — one buffer each, as
+    /// the title states its buffers — is one global barrier.
+    #[test]
+    fn identical_entries_of_one_call_are_one_barrier() {
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
+        };
+        let read = settled(&[g; 20]);
+        assert_eq!(read.kept, [g]);
+        assert_eq!(read.coalesced, 19);
+        assert!(g.global_takes());
+    }
+
+    /// `FULL` orders everything before with everything after: every other
+    /// global barrier of its call says nothing, and the call's ordering of
+    /// execute-indirect is kept even though the entry that said it goes.
+    #[test]
+    fn full_leaves_one_barrier_and_keeps_ordering_indirect() {
+        let indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let other = Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST] };
+        assert!(indirect.orders_indirect() && !other.orders_indirect());
+        let read = settled(&[indirect, other, FULL, other]);
+        assert_eq!(read.kept, [FULL]);
+        assert_eq!(read.coalesced, 3);
+        assert!(read.orders_indirect);
+    }
+
+    /// Two entries of the same two syncs become one naming every access
+    /// either has, where D3D12 takes the pair: invalidated once, not twice.
+    #[test]
+    fn entries_of_the_same_syncs_merge_their_accesses() {
+        let sync = [SYNC_ALL_SHADING, SYNC_COPY];
+        let srv = Global { sync, access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST] };
+        let uav = Global { sync, access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST] };
+        let read = settled(&[srv, uav]);
+        let merged = Global {
+            sync,
+            access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
+        };
+        assert_eq!(read.kept, [merged]);
+        assert!(merged.global_takes(), "D3D12 takes the merged pair");
+        assert_eq!(read.coalesced, 1);
+        // An entry naming nothing more than one kept is left out too.
+        let read = settled(&[merged, srv]);
+        assert_eq!(read.kept, [merged]);
+        assert_eq!(read.coalesced, 1);
+    }
+
+    /// A merged pair D3D12 refuses in a global barrier leaves both entries
+    /// as they are: the merge never makes a barrier the host would refuse.
+    /// (A guard: [`Read::host_access`], ahead of this, gives such entries
+    /// any access, and those of one syncs are then the same entry.)
+    #[test]
+    fn a_merged_pair_d3d12_refuses_leaves_both() {
+        // No one layout holds DEPTH_STENCIL_WRITE and RENDER_TARGET together,
+        // so neither side of the merged pair is a pair a barrier can state.
+        let sync = [SYNC_ALL_SHADING, SYNC_COPY];
+        let there = Global { sync, access: [ACCESS_DEPTH_STENCIL_WRITE, 0x8] };
+        let back = Global { sync, access: [0x8, ACCESS_DEPTH_STENCIL_WRITE] };
+        let merged = Global {
+            sync,
+            access: [ACCESS_DEPTH_STENCIL_WRITE | 0x8, ACCESS_DEPTH_STENCIL_WRITE | 0x8],
+        };
+        assert!(!merged.global_takes(), "no layout holds the bits of both sides");
+        let read = settled(&[there, back]);
+        assert_eq!(read.kept, [there, back]);
+        assert_eq!(read.coalesced, 0);
+    }
+
+    /// Entries of different syncs are never merged, and the ones kept keep
+    /// the title's order.
+    #[test]
+    fn different_syncs_stay_apart_in_the_titles_order() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE] };
+        let read = settled(&[a, b, a, b]);
+        assert_eq!(read.kept, [a, b]);
+        assert_eq!(read.coalesced, 2);
+        // One entry alone, or none, is left as it is.
+        assert_eq!(settled(&[a]).kept, [a]);
+        assert!(settled(&[]).kept.is_empty());
     }
 }
