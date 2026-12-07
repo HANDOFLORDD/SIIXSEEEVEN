@@ -14997,10 +14997,10 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
-            p.meter.frame(p.hwnd);
             if let Some(started) = present_started {
                 crate::spiketrace::record_present_us(started.elapsed().as_micros() as u64);
             }
+            p.meter.frame(p.hwnd);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -15122,10 +15122,10 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
             if let Some(started) = present_started {
                 crate::spiketrace::record_present_us(started.elapsed().as_micros() as u64);
             }
+            p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
