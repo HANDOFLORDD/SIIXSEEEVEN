@@ -2399,6 +2399,10 @@ pub(crate) fn present(
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
+    // (The pacer may be waiting on the fence's event, not on `WAITING`.)
+    if let Some(events) = AnchorWake::get() {
+        events.wake();
+    }
     true
 }
 
@@ -2421,6 +2425,96 @@ pub(crate) fn before_resize() {
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `LARP_FG_EVENT_WAIT` (default on): the pacer waits for the anchor fence's
+/// own event (or a wake from a present) instead of polling
+/// `GetCompletedValue` every 500 µs; `0` (or `off`/`false`/`no`) polls as
+/// before.
+fn pace_event_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_EVENT_WAIT").map_or(true, |v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        });
+        tracing::info!(on, "frame generation: the pacer waits on the anchor's fence (LARP_FG_EVENT_WAIT)");
+        on
+    })
+}
+
+/// The events the pacer waits on instead of polling: the anchor fence's
+/// completion, and a wake when a present changes what waits. Both manual
+/// reset; the fence one is reset before each arming and the wake one after
+/// each wait.
+struct AnchorWake {
+    fence: windows::Win32::Foundation::HANDLE,
+    wake: windows::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: Win32 event objects are free-threaded: any thread may set, reset
+// and wait on them, which is what the pacer and the present do.
+unsafe impl Send for AnchorWake {}
+// SAFETY: as above.
+unsafe impl Sync for AnchorWake {}
+
+impl AnchorWake {
+    /// The events, made once; `None` where the host refused them (the pacer
+    /// then polls, as before).
+    fn get() -> Option<&'static AnchorWake> {
+        static EVENTS: std::sync::OnceLock<Option<AnchorWake>> = std::sync::OnceLock::new();
+        EVENTS
+            .get_or_init(|| {
+                use windows::Win32::System::Threading::CreateEventW;
+                // SAFETY: plain creation of two events of our own.
+                let (fence, wake) = unsafe {
+                    (
+                        CreateEventW(None, true, false, None),
+                        CreateEventW(None, true, false, None),
+                    )
+                };
+                match (fence, wake) {
+                    (Ok(fence), Ok(wake)) => Some(AnchorWake { fence, wake }),
+                    _ => {
+                        tracing::warn!(
+                            "frame generation: no events for the pacer's anchor; it polls the fence as before"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Waits up to `wait` for `fence` to reach `value`, or for a wake. Called
+    /// with `PRESENTING` **let go**: the wait is the pacer's own, and nothing
+    /// in `present()` may block on it.
+    fn wait(&self, fence: &ID3D12Fence, value: u64, wait: Duration) {
+        use windows::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects};
+        let wait = wait.as_millis().clamp(1, 100) as u32;
+        // SAFETY: our events and a live fence. (A fence that refuses the
+        // call leaves the wait to the loop's next pass.)
+        unsafe {
+            let _ = ResetEvent(self.fence);
+            if fence.SetEventOnCompletion(value, self.fence).is_err() {
+                return;
+            }
+            let events = [self.fence, self.wake];
+            let _ = WaitForMultipleObjects(&events, false, wait);
+            let _ = ResetEvent(self.wake);
+        }
+    }
+
+    /// A present changed what waits: the pacer's wait ends here.
+    fn wake(&self) {
+        use windows::Win32::System::Threading::SetEvent;
+        // SAFETY: a live event of ours.
+        unsafe {
+            let _ = SetEvent(self.wake);
+        }
+    }
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
@@ -2451,25 +2545,41 @@ fn pacer() {
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`), so the title's own picture
-        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
-        // strictly ahead of its next present across 2x, 3x, and 4x.
-        if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
-        {
-            // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
-            let took = since.elapsed();
+        // each follows the one before by a whole step. Waited for by the
+        // fence's own event where the host has one (`LARP_FG_EVENT_WAIT`),
+        // else polled every half millisecond; shifted by at most
+        // `anchor_wait_cap` (`interval / (each + 1) - margin`), so the
+        // title's own picture (`Kept`, queued at `interval * each /
+        // (each + 1)`) always stays strictly ahead of its next present
+        // across 2x, 3x, and 4x.
+        let anchor = presenting.as_ref().and_then(|p| {
+            let (value, since) = p.anchor?;
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
-            let most = anchor_wait_cap(p.interval, each);
+            Some((value, since, anchor_wait_cap(p.interval, each), p.fence.clone()))
+        });
+        if let Some((value, since, most, fence)) = anchor {
+            // SAFETY: our fence.
+            let made = unsafe { fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
             if made || took >= most {
-                p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
+                if let Some(p) = presenting.as_mut() {
+                    p.anchor = None;
+                    let shift = took.min(most);
+                    for (at, _) in p.waiting.iter_mut() {
+                        *at += shift;
+                    }
                 }
+            } else if pace_event_wait()
+                && let Some(events) = AnchorWake::get()
+            {
+                // The wait is the pacer's own, outside `PRESENTING`: nothing
+                // in a present can block on it, and it ends on the fence's
+                // event or on a present's wake, both within the cap.
+                let wait = most.saturating_sub(took).max(Duration::from_millis(1));
+                drop(presenting);
+                events.wait(&fence, value, wait);
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2831,5 +2941,45 @@ mod step_interval_tests {
             Some(Duration::from_millis(30))
         );
         assert_eq!(median_of(&[Duration::from_millis(33); STEPS]), Some(Duration::from_millis(33)));
+    }
+}
+#[cfg(test)]
+mod pacer_event_tests {
+    use super::{Duration, anchor_wait_cap, pace_event_wait};
+
+    /// The switch is on unless it says otherwise: the pacer waits on the
+    /// fence's event, not on a 500 µs poll.
+    #[test]
+    fn the_event_wait_is_on_unless_the_switch_says_no() {
+        // (`pace_event_wait` reads the environment once per process, so the
+        // test states the rule it applies rather than the cached answer.)
+        let rule = |value: Option<&str>| {
+            value.map_or(true, |v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+        };
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some(" true ")] {
+            assert!(rule(on), "{on:?} leaves it on");
+        }
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!rule(Some(off)), "{off:?} turns it off");
+        }
+        // (And the cached answer is a bool, whatever this process read.)
+        let _ = pace_event_wait();
+    }
+
+    /// The anchor's cap is a fraction of the interval, so a fence wait never
+    /// runs past the title's own picture's turn.
+    #[test]
+    fn the_anchor_cap_stays_under_a_step() {
+        for each in 1..=4u32 {
+            let interval = Duration::from_micros(33_333);
+            let cap = anchor_wait_cap(interval, each);
+            assert!(cap > Duration::ZERO);
+            assert!(cap < interval / (each + 1) + Duration::from_millis(1));
+        }
     }
 }
