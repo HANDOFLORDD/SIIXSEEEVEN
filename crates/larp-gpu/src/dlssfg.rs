@@ -2088,7 +2088,11 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let locked = crate::spiketrace::enabled().then(Instant::now);
     let mut presenting = held(&PRESENTING);
+    if let Some(started) = locked {
+        crate::spiketrace::record_fg_wait_us(started.elapsed().as_micros() as u64);
+    }
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2586,14 +2590,22 @@ fn pacer() {
                 // event or on a present's wake, both within the cap.
                 let wait = most.saturating_sub(took).max(Duration::from_millis(1));
                 drop(presenting);
+                let waited = crate::spiketrace::enabled().then(Instant::now);
                 events.wait(&fence, value, wait);
+                if let Some(started) = waited {
+                    crate::spiketrace::record_fg_wait_us(started.elapsed().as_micros() as u64);
+                }
                 presenting = held(&PRESENTING);
                 continue;
             } else {
+                let waited = crate::spiketrace::enabled().then(Instant::now);
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+                if let Some(started) = waited {
+                    crate::spiketrace::record_fg_wait_us(started.elapsed().as_micros() as u64);
+                }
                 continue;
             }
         }

@@ -320,6 +320,7 @@ mod tests {
         let mut card_heap: Option<ID3D12Heap> = None;
         // SAFETY: plain heap creation.
         unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
+        crate::spiketrace::record_heap_create();
         set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
 
         let after = counts();

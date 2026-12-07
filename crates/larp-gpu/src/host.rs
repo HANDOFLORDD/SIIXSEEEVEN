@@ -6296,6 +6296,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::spiketrace::record_gpu_wait_us(us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -7577,6 +7578,7 @@ impl Host {
                         }
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::spiketrace::record_copy_list();
                         Ok(())
                     })
                 };
@@ -7608,6 +7610,7 @@ impl Host {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::spiketrace::record_copy_list();
                     Ok(())
                 })
             };
@@ -7864,6 +7867,7 @@ impl Host {
     fn mips_send(&self, number: u64) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let mips_started = crate::spiketrace::enabled().then(std::time::Instant::now);
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take_budgeted(crate::mips::budget());
@@ -8016,6 +8020,9 @@ impl Host {
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
+        }
+        if let Some(started) = mips_started {
+            crate::spiketrace::record_mips_us(started.elapsed().as_micros() as u64);
         }
     }
 
@@ -9561,6 +9568,7 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let handed = crate::spiketrace::enabled().then(std::time::Instant::now);
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
@@ -9572,6 +9580,9 @@ impl Host {
             start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
+        if let Some(started) = handed {
+            crate::spiketrace::record_submit_us(started.elapsed().as_micros() as u64);
+        }
         Ok((marks, last))
     }
 
@@ -10509,6 +10520,7 @@ impl Host {
                 }
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            crate::spiketrace::record_cpu_prep_us((prepared - started).saturating_sub(settled).as_micros() as u64);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -10637,6 +10649,8 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        crate::spiketrace::record_cpu_prep_us((prepared - started).as_micros() as u64);
+        crate::spiketrace::record_gpu_wait_us(gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -12731,6 +12745,7 @@ impl HostList {
             };
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::spiketrace::record_copy_bytes(copied as u64);
         }
     }
 }
@@ -12881,6 +12896,7 @@ impl Batch {
             crate::copystat::range(*from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::spiketrace::record_copy_bytes(copied as u64);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -12898,6 +12914,7 @@ impl Batch {
             }
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::spiketrace::record_copy_bytes(copied as u64);
         }
     }
 
@@ -13748,11 +13765,17 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The last three frames' figures for `LARP_SPIKE_TRACE_MS` (off, and
+    /// never read, when the variable is unset).
+    spike_ring: crate::spiketrace::SpikeRing,
 }
 
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        // Reads the threshold (and logs which one it is) before the first
+        // frame is counted.
+        let _ = crate::spiketrace::threshold_ms();
         Meter {
             since: now,
             frames: 0,
@@ -13764,6 +13787,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            spike_ring: crate::spiketrace::SpikeRing::new(),
         }
     }
 
@@ -13808,8 +13832,14 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        let mut interval_us = 0u64;
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            interval_us = u64::from(us);
+            self.intervals.push(us);
+        }
+        if crate::spiketrace::enabled() {
+            self.spike_ring.on_frame(crate::frame::current(), interval_us, crate::draw::drawn());
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14848,6 +14878,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let present_started = crate::spiketrace::enabled().then(std::time::Instant::now);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -14967,6 +14998,9 @@ impl Host {
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
+            if let Some(started) = present_started {
+                crate::spiketrace::record_present_us(started.elapsed().as_micros() as u64);
+            }
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -15089,6 +15123,9 @@ impl Host {
                 }
             }
             p.meter.frame(p.hwnd);
+            if let Some(started) = present_started {
+                crate::spiketrace::record_present_us(started.elapsed().as_micros() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -15916,6 +15953,7 @@ impl Host {
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        crate::spiketrace::record_heap_create();
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
