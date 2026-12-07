@@ -998,6 +998,9 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    /// One thread is making a new arena, and the others wait for it on
+    /// [`ARENA_READY`] ([`upload_then`]).
+    making_arena: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1082,6 +1085,14 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+///
+/// A new arena is made by **one** thread ([`crate::singleflight::run`]):
+/// twelve detiling workers short of room at once used to make twelve 32 MiB
+/// upload heaps in the same millisecond, which the driver serialised into a
+/// 420-510 ms freeze of the whole device (and eleven of the twelve were then
+/// thrown away). The others wait for the one and cut from it.
+/// `LARP_SINGLE_FLIGHT_ARENA=0` restores the old parallel making, for an A/B
+/// without a rebuild.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,26 +1101,118 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, _spare)) => return Some(then(q, cut)),
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let q = g.get_or_insert_with(Queue::default);
-    if !may(q) {
+    if let Want::Own(n) = want {
+        // (a buffer of its own does not touch the shared arena: made with
+        // the lock let go, then the same cut under it)
+        let made = make_upload(Want::Own(n))?;
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            drop(g);
+            drop(made);
+            return None;
+        }
+        let (cut, spare) = q.cut(len, Some(made)).ok()?;
+        let r = then(q, cut);
         drop(g);
-        drop(made);
-        return None;
+        drop(spare);
+        return Some(r);
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
-    let r = then(q, cut);
-    drop(g);
-    drop(spare);
-    Some(r)
+    let mut then = Some(then);
+    // Memory a cut replaced or found surplus: let go after the lock.
+    let mut spares: Vec<Made> = Vec::new();
+    let result = crate::singleflight::run(
+        &QUEUE,
+        &ARENA_READY,
+        arena_single_flight(),
+        queue_making_arena,
+        queue_set_making_arena,
+        |g: &mut Option<Queue>, made: Option<Made>| {
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                // A freshly made arena is still handed to the queue when the
+                // one it has lacks room: the threads waiting for one use it
+                // at once instead of making another.
+                if let Some(made) = made
+                    && let Some(spare) = adopt_arena(q, len, made)
+                {
+                    spares.push(spare);
+                }
+                return crate::singleflight::Attempt::Denied;
+            }
+            match q.cut(len, made) {
+                Ok((cut, spare)) => {
+                    if let Some(spare) = spare {
+                        spares.push(spare);
+                    }
+                    let Some(then) = then.take() else { return crate::singleflight::Attempt::Denied };
+                    crate::singleflight::Attempt::Ready(then(q, cut))
+                }
+                Err(want) => crate::singleflight::Attempt::Need(want),
+            }
+        },
+        make_upload,
+    );
+    drop(spares);
+    result
+}
+
+/// `made` (a new arena) put into `q` when the arena it has still lacks room
+/// for `len`: what must be let go of after the lock, if anything.
+fn adopt_arena(q: &mut Queue, len: u64, made: Made) -> Option<Made> {
+    match made {
+        Made::Arena(arena) => {
+            let len = len.next_multiple_of(PLACEMENT);
+            if q.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+                q.arena.replace(arena).map(Made::Arena)
+            } else {
+                Some(Made::Arena(arena))
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// `LARP_SINGLE_FLIGHT_ARENA` (default `true`): one thread makes a new upload
+/// arena while the others wait for it. `0` (or `off`/`false`/`no`) restores
+/// the old parallel making, for an A/B without a rebuild.
+fn parse_single_flight_arena(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn arena_single_flight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_single_flight_arena(std::env::var("LARP_SINGLE_FLIGHT_ARENA").ok().as_deref());
+        tracing::info!(
+            on,
+            "texture events: one thread makes the upload arena (LARP_SINGLE_FLIGHT_ARENA)"
+        );
+        on
+    })
+}
+
+fn queue_making_arena(g: &Option<Queue>) -> bool {
+    g.as_ref().is_some_and(|q| q.making_arena)
+}
+
+fn queue_set_making_arena(g: &mut Option<Queue>, making: bool) {
+    g.get_or_insert_with(Queue::default).making_arena = making;
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Signalled when the thread making a new arena has installed it (or given
+/// the making up): the waiters look again ([`upload_then`]).
+static ARENA_READY: std::sync::Condvar = std::sync::Condvar::new();
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4906,5 +5009,86 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ARENA, PLACEMENT, parse_single_flight_arena};
+    use crate::singleflight::{Attempt, run};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    /// The switch is on unless it says otherwise: an A/B needs no rebuild.
+    #[test]
+    fn the_single_flight_arena_is_on_unless_the_switch_says_no() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some(" true "), Some("2")] {
+            assert!(parse_single_flight_arena(on), "{on:?} leaves it on");
+        }
+        for off in ["0", "off", "false", "no", " OFF ", "\tNo\n"] {
+            assert!(!parse_single_flight_arena(Some(off)), "{off:?} turns it off");
+        }
+    }
+
+    /// Twelve detiling workers short of arena room at the same instant make
+    /// **one** 32 MiB arena, not twelve (the measured 420-510 ms freeze), and
+    /// every one of them is served a distinct, non-overlapping cut of it.
+    #[test]
+    fn twelve_workers_short_at_once_make_one_arena() {
+        #[derive(Default)]
+        struct Fake {
+            making: bool,
+            /// Where the arena's next cut starts; `None`: no arena yet.
+            used: Option<u64>,
+        }
+        // (a test arena, cut in steps: twelve cuts fit many times over)
+        let cut = PLACEMENT * 8;
+        let len = ARENA;
+
+        let state = Mutex::new(Fake::default());
+        let ready = Condvar::new();
+        let makes = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..12 {
+                let (state, ready, makes) = (&state, &ready, &makes);
+                handles.push(scope.spawn(move || {
+                    run(
+                        state,
+                        ready,
+                        true,
+                        |s: &Fake| s.making,
+                        |s: &mut Fake, m: bool| s.making = m,
+                        move |s: &mut Fake, made: Option<()>| {
+                            if made.is_some() {
+                                s.used = Some(0);
+                            }
+                            let Some(used) = s.used else { return Attempt::Need(()) };
+                            if used + cut > len {
+                                return Attempt::Need(());
+                            }
+                            s.used = Some(used + cut);
+                            Attempt::Ready(used)
+                        },
+                        |()| {
+                            makes.fetch_add(1, Ordering::SeqCst);
+                            // (a 32 MiB driver creation takes a while)
+                            std::thread::sleep(Duration::from_millis(5));
+                            Some(())
+                        },
+                    )
+                    .expect("a cut")
+                }));
+            }
+            let mut cuts: Vec<u64> = handles.into_iter().map(|h| h.join().expect("no panic")).collect();
+            cuts.sort_unstable();
+            assert_eq!(makes.load(Ordering::SeqCst), 1, "one arena made for twelve callers");
+            assert_eq!(cuts.len(), 12);
+            for (i, at) in cuts.iter().enumerate() {
+                assert_eq!(*at, i as u64 * cut, "cuts are distinct and do not overlap");
+                assert!(*at + cut <= len, "every cut is inside the arena");
+            }
+        });
     }
 }

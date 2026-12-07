@@ -114,6 +114,7 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
+mod singleflight;
 mod spiketrace;
 mod staging;
 #[cfg(feature = "diagnostics")]
