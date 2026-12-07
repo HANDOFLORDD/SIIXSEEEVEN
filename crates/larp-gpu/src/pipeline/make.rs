@@ -1,4 +1,4 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
+﻿//! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
 //! every one the title creates is queued at once, and the title is kept at
 //! its menu until the queue is empty ([`holding_input`]), with the count
@@ -64,7 +64,10 @@ pub(crate) struct Pending {
     /// pipeline: never budget-drop it again (`ready` waits in full), so a
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// Frames whose draws this pipeline was not made for: the frame's wait
+    /// budget is spent on it up to MOST_DROPPED_FRAMES of them, then the
+    /// unbounded wait ([udgeted_wait]).
+    dropped_frames: AtomicU8,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -99,7 +102,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frames: AtomicU8::new(0),
             base: None,
         }
     }
@@ -119,7 +122,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frames: AtomicU8::new(0),
             base: Some(base.clone()),
         }
     }
@@ -364,10 +367,18 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM, and keep
+/// them again once it is back above 5 GiB: a spike at load must not pause
+/// that retention for the rest of the session.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 5 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Frames a non-lasting pipeline's draws are dropped for before its wait is
+/// unbounded ([`budgeted_wait`]): 130 to 260 ms of background compile at the
+/// title's frame times.
+const MOST_DROPPED_FRAMES: u8 = 8;
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
@@ -394,6 +405,17 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
 
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        // Back above the resume line: retention is kept again. A load spike
+        // that pushed the commit headroom under the floor is over, and the
+        // pipelines kept from here on cost the commit it has room for.
+        if SystemCommit::sample().is_some_and(|c| c.headroom() >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES)
+            && DRAWN_COMMIT_LOW.swap(false, Ordering::Relaxed)
+        {
+            tracing::info!(
+                resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
+                "pipelines: commit headroom is back above 5 GiB; keeping drawn-pipeline and quad mask variant retention again"
+            );
+        }
         return;
     }
     if let Some(commit) = SystemCommit::sample()
@@ -551,7 +573,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            p.dropped_frames.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -567,7 +589,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    p.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -598,10 +620,20 @@ enum BudgetedWait {
 /// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
 /// into a target kept across frames) keeps the default wait: drawn whole
 /// there, the pixels the mask leaves out would stay.
+///
+/// A pipeline not lasting and not a variant is waited for within the frame's
+/// budget while it has been dropped for fewer than [`MOST_DROPPED_FRAMES`]
+/// frames; past that the wait is unbounded ([`BudgetedWait::DefaultPath`]),
+/// as a pipeline that must be had is. The frames are the title's: at 16 to
+/// 33 ms each, eight of them are 130 to 260 ms of background compile, which
+/// is what a graphics pipeline takes cold on one worker, and a frame waits
+/// its budget on each and drops the draw only if the worker is slower still.
+/// (Before this, one dropped frame made every later one wait for the whole
+/// compile: 5,954 ms of the title's frames held in one run.)
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_frames: u8,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -613,7 +645,7 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && dropped_frames < MOST_DROPPED_FRAMES => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -1848,8 +1880,8 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// physical RAM so concurrent D3D12 driver compiles (~400â€“600 MB working set each)
+/// do not exhaust system memory or thrash the pagefile on 16â€“32 GiB PCs.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
@@ -2391,28 +2423,28 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_the_drop_window() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for dropped in [0u8, 1, MOST_DROPPED_FRAMES] {
+                    assert_eq!(budgeted_wait(lasting, is_quad, dropped, None, true), BudgetedWait::DefaultPath);
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, 0, b, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 0, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, MOST_DROPPED_FRAMES, b, true), BudgetedWait::SkipQuadVariant);
         // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, 0, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, MOST_DROPPED_FRAMES, b, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -2428,17 +2460,17 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+            for dropped in [0u8, 1, MOST_DROPPED_FRAMES] {
+                assert_eq!(budgeted_wait(false, true, dropped, budget, false), BudgetedWait::SkipQuadVariant);
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(budgeted_wait(true, true, dropped, budget, false), BudgetedWait::DefaultPath);
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 0, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, None, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, 0, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
@@ -2482,5 +2514,46 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+#[cfg(test)]
+mod drop_window_tests {
+    use super::{
+        BudgetedWait, DRAWN_LOW_COMMIT_HEADROOM_BYTES, DRAWN_RESUME_COMMIT_HEADROOM_BYTES, MOST_DROPPED_FRAMES,
+        budgeted_wait, drawn_commit_headroom_low,
+    };
+    use std::time::Duration;
+
+    /// A pipeline the frame's budget does not finish is waited for on each of
+    /// eight frames, then for as long as it takes: one slow compile no longer
+    /// holds the title's next frame for the whole of it.
+    #[test]
+    fn a_dropped_pipeline_waits_its_budget_for_eight_frames_then_forever() {
+        let b = Some(Duration::from_millis(8));
+        let wait = BudgetedWait::Wait(Duration::from_millis(8));
+        for dropped in 0..MOST_DROPPED_FRAMES {
+            assert_eq!(budgeted_wait(false, false, dropped, b, false), wait, "frame {dropped}");
+        }
+        assert_eq!(budgeted_wait(false, false, MOST_DROPPED_FRAMES, b, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, u8::MAX, b, false), BudgetedWait::DefaultPath);
+        // A frame over the cap leaves it there: the window does not reopen.
+        assert_eq!(budgeted_wait(false, false, MOST_DROPPED_FRAMES.saturating_add(1), b, false), BudgetedWait::DefaultPath);
+        // (A pipeline made is not asked about: the caller's made.get() is
+        // is_some, and nothing waits at all.)
+    }
+
+    /// The residence guard pauses drawn pipelines below 4 GiB of Windows
+    /// commit headroom and keeps them again above 5 GiB: a spike at load does
+    /// not pause it for the session, and the two lines do not chatter.
+    #[test]
+    fn the_commit_guard_resumes_above_its_own_line() {
+        assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        assert!(DRAWN_RESUME_COMMIT_HEADROOM_BYTES > DRAWN_LOW_COMMIT_HEADROOM_BYTES, "room between the lines");
+        for headroom in [DRAWN_LOW_COMMIT_HEADROOM_BYTES, DRAWN_RESUME_COMMIT_HEADROOM_BYTES - 1] {
+            assert!(!drawn_commit_headroom_low(headroom), "{headroom} is not under the floor");
+            assert!(headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES, "{headroom} is not above the resume line");
+        }
+        assert!(DRAWN_RESUME_COMMIT_HEADROOM_BYTES >= 5 << 30);
     }
 }

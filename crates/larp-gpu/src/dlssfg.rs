@@ -1,4 +1,4 @@
-//! Frame generation between the title's presented frames, by one of two
+﻿//! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
 //! the title's (none, or one to five: 2x to 6x) and by which
@@ -1225,6 +1225,33 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
+/// The title's steps the pictures are shown at the interval of: five, so one
+/// or two long frames leave the median where it was and a change of the
+/// scene's load reaches it in three.
+const STEPS: usize = 5;
+
+/// The median of `steps`: their middle (the mean of the two middle ones when
+/// there is an even number of them), `None` for none.
+fn median_of(steps: &[Duration]) -> Option<Duration> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut sorted = steps.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    Some(if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2 })
+}
+
+/// `steps` â€” a ring of [`STEPS`] of the title's frame times, `count` of them
+/// filled, the next at `pos` â€” with `step` added: the interval the pictures
+/// are shown at, the median of the filled ones.
+fn step_interval(steps: &mut [Duration; STEPS], count: &mut usize, pos: &mut usize, step: Duration) -> Duration {
+    steps[*pos] = step;
+    *pos = (*pos + 1) % STEPS;
+    *count = (*count + 1).min(STEPS);
+    median_of(&steps[..*count]).unwrap_or(step)
+}
+
 struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
@@ -1244,6 +1271,14 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    /// The last steps the title's frames took, the newest at `step_pos`
+    /// when `step_count` has filled them: what the interval is the median
+    /// of.
+    steps: [Duration; STEPS],
+    /// How many of `steps` are the title's (up to [`STEPS`]), and where the
+    /// next goes.
+    step_count: usize,
+    step_pos: usize,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1292,12 +1327,22 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            steps: [Duration::from_micros(33_333); STEPS],
+            step_count: 0,
+            step_pos: 0,
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
         })
+    }
+
+    /// The title's frame took `step`: the interval the pictures are shown at
+    /// becomes the median of its last [`STEPS`] frames
+    /// ([`step_interval`]).
+    fn take_step(&mut self, step: Duration) {
+        self.interval = step_interval(&mut self.steps, &mut self.step_count, &mut self.step_pos, step);
     }
 
     /// With the card's time summed (`crate::cardzones::times`): every list
@@ -2054,10 +2099,14 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        // The interval is the median of the title's last frames, not half
+        // the last step and half the one before it: one 90-150 ms hitch
+        // moved the old mean up by 30-50 ms, the next fast frame arrived
+        // before the picture queued at that interval was due, and the
+        // pictures were presented in alternating 17 ms and 60 ms steps.
+        // A median of five leaves a hitch or two unmoved and follows a real
+        // change of the scene's load in three frames.
+        p.take_step(clamp_step(p.step));
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2719,5 +2768,68 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod step_interval_tests {
+    use super::{median_of, step_interval, STEPS};
+    use std::time::Duration;
+
+    fn run(steps: &mut [Duration; STEPS], count: &mut usize, pos: &mut usize, ms: u64) -> Duration {
+        step_interval(steps, count, pos, Duration::from_millis(ms))
+    }
+
+    /// A steady 35 ms stream hit by one 150 ms frame keeps the interval at
+    /// 35 ms. (The half-and-half mean it replaces went to 92.5 ms, and the
+    /// next 35 ms frame arrived before the picture queued at that interval
+    /// was due: 17 ms and 60 ms presents in turn.)
+    #[test]
+    fn one_long_frame_moves_no_interval() {
+        let (mut steps, mut count, mut pos) = ([Duration::ZERO; STEPS], 0, 0);
+        for _ in 0..5 {
+            assert_eq!(run(&mut steps, &mut count, &mut pos, 35), Duration::from_millis(35));
+        }
+        let old = (Duration::from_millis(35) + Duration::from_millis(150)) / 2;
+        assert_eq!(old, Duration::from_micros(92_500), "what the mean would have said");
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 150), Duration::from_millis(35));
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 35), Duration::from_millis(35));
+        // Two long frames of five still leave the median at 35.
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 150), Duration::from_millis(35));
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 35), Duration::from_millis(35));
+    }
+
+    /// A real change of the scene's load (35 ms to 25 ms) is followed: three
+    /// frames of the new step are the median's middle, and the interval is
+    /// 25 ms from there, without ever jumping past the new step's own.
+    #[test]
+    fn a_change_of_load_is_followed_in_three_frames() {
+        let (mut steps, mut count, mut pos) = ([Duration::ZERO; STEPS], 0, 0);
+        for _ in 0..5 {
+            run(&mut steps, &mut count, &mut pos, 35);
+        }
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 25), Duration::from_millis(35));
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 25), Duration::from_millis(35));
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 25), Duration::from_millis(25), "third frame");
+        // And it stays there while the stream holds.
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 25), Duration::from_millis(25));
+        assert_eq!(run(&mut steps, &mut count, &mut pos, 25), Duration::from_millis(25));
+    }
+
+    /// Fewer samples than the ring holds are their own median; an even count
+    /// is the mean of its two middle ones.
+    #[test]
+    fn a_short_history_is_its_own_median() {
+        assert_eq!(median_of(&[]), None);
+        assert_eq!(median_of(&[Duration::from_millis(30)]), Some(Duration::from_millis(30)));
+        assert_eq!(
+            median_of(&[Duration::from_millis(40), Duration::from_millis(20), Duration::from_millis(30)]),
+            Some(Duration::from_millis(30))
+        );
+        assert_eq!(
+            median_of(&[Duration::from_millis(40), Duration::from_millis(20)]),
+            Some(Duration::from_millis(30))
+        );
+        assert_eq!(median_of(&[Duration::from_millis(33); STEPS]), Some(Duration::from_millis(33)));
     }
 }
