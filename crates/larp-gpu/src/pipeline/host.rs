@@ -681,14 +681,34 @@ fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8, static_data:
     }
 }
 
+/// Whether `LARP_ROOT_STATIC` asks for the layer's root descriptors' data to
+/// be static while set: `1`, `on`, `true` or `yes` (trimmed, any case), and
+/// nothing else — unset is off, because the flag changes the root
+/// signature's bytes and every pipeline the driver cached from earlier runs.
+fn parse_root_static(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 impl HostPipeline {
     /// Whether the layer's own root descriptors and its table of one view
     /// tell the driver their data does not change while they are set on a
-    /// list ([`root_descriptor_flags`]): on, but for `LARP_ROOT_STATIC=0`,
-    /// which keeps every one volatile for an A/B without a rebuild.
+    /// list ([`root_descriptor_flags`]): **off unless `LARP_ROOT_STATIC` is
+    /// set to `1`**, because the flag changes the root signature's bytes,
+    /// and with them every pipeline the driver has cached from earlier runs
+    /// (88,792 of them on one card, hours of cold compilation). Opt in to
+    /// trade that once for the constant-cache loads.
     fn root_static() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        crate::perf_flags::env_bool(&ON, "LARP_ROOT_STATIC", "root descriptors' data static while set")
+        *ON.get_or_init(|| {
+            let on = parse_root_static(std::env::var("LARP_ROOT_STATIC").ok().as_deref());
+            tracing::info!(on, "perf: root descriptors' data static while set (LARP_ROOT_STATIC)");
+            on
+        })
     }
 
     /// A host pipeline for vertex and pixel shaders with the graphics
@@ -1518,6 +1538,19 @@ mod root_flag_tests {
         // Every unordered access: the title's, the fault notes, the counters.
         for slot in [0, larp_shader::emit::SLOT_FAULTS, larp_shader::emit::sites::SLOT_RT_COUNTS] {
             assert_eq!(root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot, true), VOLATILE);
+        }
+    }
+
+    /// `LARP_ROOT_STATIC` is off unless it is set to one of its on-words: the
+    /// flag changes the root signature's bytes, and with them every cached
+    /// pipeline, so it must not come on by itself.
+    #[test]
+    fn root_static_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+            assert!(!parse_root_static(off), "{off:?} is not one of its on-words");
+        }
+        for on in ["1", "on", "true", "yes", " ON ", "Yes", "\t1\n"] {
+            assert!(parse_root_static(Some(on)), "{on:?} asks for it");
         }
     }
 

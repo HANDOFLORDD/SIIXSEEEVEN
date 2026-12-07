@@ -539,18 +539,27 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+/// The megabytes `LARP_MIP_BUDGET_MB` names a frame's mip changes: **none
+/// unless it is set to a positive number** (unset, unreadable or `0`: no
+/// bound, every change a submission has waits for is taken, as before the
+/// budget). Opt-in, because the estimate below counts a compressed format's
+/// pitch by its rows, which is up to four times what it copies, and a bound
+/// on a load's changes holds the title's textures back.
+fn parse_budget(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1 << 20)
+        .saturating_mul(1 << 20)
+}
+
 /// Bytes of a frame's mip changes copied on the graphics queue, from
-/// `LARP_MIP_BUDGET_MB` (8 MiB; `0`: no bound, as before this).
+/// `LARP_MIP_BUDGET_MB` (`0`: no bound, the default).
 pub(crate) fn budget() -> u64 {
-    const MB: u64 = 8;
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("LARP_MIP_BUDGET_MB")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(MB);
-        let bytes = mb.saturating_mul(1 << 20);
-        tracing::info!(bytes, "mips: the bytes of changes a frame copies (LARP_MIP_BUDGET_MB)");
+        let bytes = parse_budget(std::env::var("LARP_MIP_BUDGET_MB").ok().as_deref());
+        tracing::info!(bytes, "mips: the bytes of changes a frame copies (LARP_MIP_BUDGET_MB, 0: no bound)");
         bytes
     })
 }
@@ -2906,7 +2915,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::within;
+    use super::{parse_budget, within};
 
     /// One change: two ops that copy something, then the show that ends it.
     fn change(bytes: u64) -> [(u64, bool); 3] {
@@ -2959,6 +2968,22 @@ mod budget_tests {
         let undone = [(1 << 20, false), (1 << 20, false)];
         assert_eq!(within(&undone, 8 << 20), (0, 0));
         assert_eq!(within(&undone, 0), (2, 2 << 20), "unbounded takes what is there");
+    }
+
+    /// `LARP_MIP_BUDGET_MB` bounds nothing unless it is set: the estimate
+    /// overcounts compressed formats and a bound must not hold a load's
+    /// textures back.
+    #[test]
+    fn the_mip_budget_is_opt_in() {
+        assert_eq!(parse_budget(None), 0);
+        assert_eq!(parse_budget(Some("")), 0);
+        assert_eq!(parse_budget(Some("0")), 0);
+        assert_eq!(parse_budget(Some("lots")), 0);
+        assert_eq!(parse_budget(Some("-4")), 0);
+        assert_eq!(parse_budget(Some("8")), 8 << 20);
+        assert_eq!(parse_budget(Some(" 32 ")), 32 << 20);
+        // (A figure past the cap is the cap.)
+        assert_eq!(parse_budget(Some("99999999")), (1 << 20) << 20);
     }
 
     /// `LARP_MIP_BUDGET_MB=0` is no bound at all, as before this.
