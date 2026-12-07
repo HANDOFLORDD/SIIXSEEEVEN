@@ -30,15 +30,19 @@ struct Heaps {
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
-    UINT64 block;
+    // The size of a heap of each pool's, in that order: a texture larger than its pool's is its own
+    // committed heap (and D3D12MA refuses one larger than the pool's own block size).
+    UINT64 blocks[3];
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+// The allocator and its pools of heaps of `block_normal`, `block_target` and `block_small` bytes
+// (plain, targets, small).
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block_normal, UINT64 block_target,
+                                       UINT64 block_small, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -46,13 +50,15 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
-    made.block = block;
+    made.blocks[0] = block_normal;
+    made.blocks[1] = block_target;
+    made.blocks[2] = block_small;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = block;
+        pool.BlockSize = made.blocks[i];
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -101,9 +107,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const int pool_idx = on_small ? 2 : target;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
-    if (info->SizeInBytes > heaps->block) {
+    if (info->SizeInBytes > heaps->blocks[pool_idx]) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
@@ -111,12 +118,16 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
         *how = 2;
     } else {
+        // The fullest block with room first (STRATEGY_MIN_MEMORY): new textures pack into the
+        // blocks already holding some, so the others drain to no allocation and D3D12MA frees
+        // them back to D3D12, instead of every block keeping a little of each.
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.CustomPool = heaps->pools[pool_idx];
+        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }

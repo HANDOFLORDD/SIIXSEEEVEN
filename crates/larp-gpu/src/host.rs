@@ -880,6 +880,9 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    // (the placed buffers' heaps: a kind's empty ones past its cushion, let go of once they have
+    // been empty for the cooldown)
+    crate::heaps::trim_idle();
 }
 
 /// The number of the last submission finished (waited for, or landed).

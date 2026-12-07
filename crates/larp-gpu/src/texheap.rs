@@ -45,7 +45,14 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block_normal: u64,
+        block_target: u64,
+        block_small: u64,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -61,9 +68,17 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// The size of a heap of each of the allocator's three pools ([`BLOCK_NORMAL`], [`BLOCK_TARGET`],
+/// [`BLOCK_SMALL`]): textures of up to that pool's size are cut from such heaps (a larger one is
+/// its own committed heap).
+pub(crate) const BLOCK_NORMAL: u64 = 32 << 20;
+/// The render-target and depth-stencil pool's: a handful of targets does not pin a big heap.
+pub(crate) const BLOCK_TARGET: u64 = 16 << 20;
+/// The pool of the textures on 4 KiB (the small ones): each block still holds hundreds of them.
+pub(crate) const BLOCK_SMALL: u64 = 16 << 20;
+/// The largest of them: what [`crate::cardmem::may_grow`] is asked for, before the pool a texture
+/// falls in is known.
+pub(crate) const BLOCK: u64 = BLOCK_NORMAL;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,16 +100,26 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        BLOCK_NORMAL,
+                        BLOCK_TARGET,
+                        BLOCK_SMALL,
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} / {} / {} MB \
+                         (plain, targets, small) in the layer's pools, a heap made while the card's budget allows",
+                        BLOCK_NORMAL >> 20,
+                        BLOCK_TARGET >> 20,
+                        BLOCK_SMALL >> 20
                     );
                     Some(allocator)
                 }
@@ -188,4 +213,27 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, BLOCK_NORMAL, BLOCK_SMALL, BLOCK_TARGET};
+
+    #[test]
+    fn the_pools_get_blocks_sized_for_what_they_hold() {
+        // (plain textures, targets, and the small ones on 4 KiB: a small number of targets no
+        // longer pins a 64 MiB heap, and a block still holds hundreds of the small ones)
+        assert_eq!(BLOCK_NORMAL, 32 << 20);
+        assert_eq!(BLOCK_TARGET, 16 << 20);
+        assert_eq!(BLOCK_SMALL, 16 << 20);
+        // (the largest is what `cardmem::may_grow` is asked for before the pool is known)
+        assert_eq!(BLOCK, BLOCK_NORMAL);
+        assert_eq!(BLOCK, BLOCK_NORMAL.max(BLOCK_TARGET).max(BLOCK_SMALL));
+        for block in [BLOCK_NORMAL, BLOCK_TARGET, BLOCK_SMALL] {
+            // (whole heaps: the device's placement alignment)
+            assert_eq!(block % (64 << 10), 0);
+            // (smaller than the 64 MiB heaps of before, whose tail waste was 341-397 MB)
+            assert!(block < 64 << 20);
+        }
+    }
 }

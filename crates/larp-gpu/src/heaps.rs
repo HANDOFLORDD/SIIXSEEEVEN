@@ -31,12 +31,16 @@
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
-//! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
-//! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
-//! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
+//! is [`size`] of its kind (32 MiB, 16 for read-back memory), so a kind's
+//! slack is a heap's worth at most, not the 128 MiB heaps of before. A heap
+//! with every piece free is let go of, but for one spare of each kind kept
+//! empty for the next buffers, and a second one kept [`COOLDOWN`] (2 s) past
+//! its emptying: made and let go every frame, they would otherwise make and
+//! release a heap at the boundary, also while the card's use is past the
+//! layer's target, where it stays on a small card. A burst that leaves three
+//! empty at once gives the extra up immediately (`release_plan`). So memory
+//! the reserved buffers give back is the card's again, but for one heap. A
+//! heap's number stays its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
@@ -56,10 +60,28 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
-const MOST: u64 = 32 << 20;
+/// A heap's size by kind, and the largest piece cut from one (larger buffers are committed, as
+/// before). The card's and the CPU-filled kinds hold a frame's buffers in a few heaps of a
+/// manageable size; read-back memory is the smallest (a frame's is tens of megabytes, in a few
+/// heaps), so a small number of read-backs does not pin a heap's worth of it empty.
+fn size(kind: Kind) -> u64 {
+    match kind {
+        Kind::Card | Kind::Upload | Kind::Shared => 32 << 20,
+        Kind::ReadBack => 16 << 20,
+    }
+}
+
+/// The largest piece cut from a heap of `kind`: a whole heap, so that any buffer `buffer` or
+/// `tiles` takes fits one (a larger one is committed by its caller, as before).
+fn most(kind: Kind) -> u64 {
+    size(kind)
+}
+
+/// How long a heap of a kind stays empty past its kind's cushion before it is let go of: a
+/// buffer made and let go each frame would otherwise make and release a heap at the boundary,
+/// sixty times a second ([`release_plan`]).
+const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -87,15 +109,87 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// The bytes it was made with ([`size`] of its kind).
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Since when every piece has been free (`None` while one is taken), for [`release_plan`].
+    emptied_at: Option<std::time::Instant>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
+    }
+}
+
+/// The heap to cut from among those that have a free piece long enough (`free`: how many bytes
+/// each has free, and what names it): the one with the fewest, so a heap with pieces already in
+/// it is cut from before an empty one, whose free bytes are all of it. The empty ones then stay
+/// empty for [`release_plan`] to let go of.
+fn fullest<T>(heaps: impl Iterator<Item = (u64, T)>) -> Option<T> {
+    heaps.min_by_key(|&(free, _)| free).map(|(_, what)| what)
+}
+
+/// Which of a kind's heaps to let go of now (`now` on the trim's clock), from each heap's
+/// emptiness and since when: every empty one past the second, oldest first (a burst just
+/// drained), then the older of the two that are left if it has been empty for [`COOLDOWN`].
+/// The newest empty heap always stays: the kind's cushion, kept for the next buffers.
+fn release_plan(heaps: impl IntoIterator<Item = (bool, Option<std::time::Instant>)>, now: std::time::Instant) -> Vec<usize> {
+    let mut empty: Vec<(std::time::Instant, usize)> = heaps
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (empty, _))| *empty)
+        // (an empty heap with no clock on it is taken as just emptied: the newest, kept)
+        .map(|(i, (_, since))| (since.unwrap_or(now), i))
+        .collect();
+    empty.sort_unstable_by_key(|&(since, _)| since);
+    let excess = empty.len().saturating_sub(2);
+    let mut release: Vec<usize> = empty.drain(..excess).map(|(_, i)| i).collect();
+    if empty.len() == 2 {
+        let (since, i) = empty[0];
+        if now.saturating_duration_since(since) >= COOLDOWN {
+            release.push(i);
+        }
+    }
+    release
+}
+
+/// [`release_plan`] for `pool`, taken out of its table (`None` left in each number, kept for the
+/// next heap made): the heaps are dropped by the caller, outside `POOLS`.
+fn release_now(pool: &mut Pool, now: std::time::Instant) -> Vec<Heap> {
+    let plan = release_plan(pool.heaps.iter().map(|h| h.as_ref().map_or((false, None), |h| (h.empty(), h.emptied_at))), now);
+    plan.into_iter().filter_map(|i| pool.heaps[i].take()).collect()
+}
+
+/// Lets go of `released` heaps, counted and dropped outside `POOLS` (the host's release of the
+/// heap). Only an empty heap is ever here, so nothing the card may use names it.
+fn release_heaps(kind: usize, released: impl IntoIterator<Item = Heap>) {
+    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+}
+
+/// Once a second ([`crate::host::sweep`]) and after a piece comes back: lets go of the heaps of
+/// every kind that have been empty for [`COOLDOWN`] past the kind's cushion, and of any past the
+/// second at once.
+pub(crate) fn trim_idle() {
+    let now = std::time::Instant::now();
+    let released = {
+        let mut pools = pools();
+        let mut released: Vec<(usize, Heap)> = Vec::new();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            released.extend(release_now(pool, now).into_iter().map(|h| (kind, h)));
+        }
+        released
+    };
+    for (kind, h) in released {
+        release_heaps(kind, [h]);
     }
 }
 
@@ -130,8 +224,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
+/// that a creation (a driver call of a kind's heap size) never holds up the
+/// buffers the host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
@@ -142,17 +236,17 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        let fullest_heap = fullest(
+            pool.heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    let h = h.as_ref()?;
+                    let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                    Some((h.free_bytes, (i, at, n)))
+                }),
+        );
+        if let Some((i, at, n)) = fullest_heap
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
@@ -160,14 +254,17 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            // (it holds a piece again: not one to trim)
+            h.emptied_at = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
             return None;
         }
     }
+    let heap_size = size(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +291,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +300,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_size > len {
+        free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, emptied_at: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -228,9 +325,9 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// A piece free again: joined with the free pieces beside it. A heap it leaves empty is noted as
+/// empty now, and the kind's empty heaps are let go of by [`release_plan`]: the cushion, then a
+/// second one past [`COOLDOWN`].
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
@@ -249,20 +346,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
+        let now = std::time::Instant::now();
+        if h.empty() {
+            h.emptied_at.get_or_insert(now);
         }
+        release_now(pool, now)
     };
-    // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
-    }
+    release_heaps(kind, released);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -341,7 +431,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > most(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -444,7 +534,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -463,4 +553,86 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COOLDOWN, Kind, STEP, fullest, most, release_plan, size};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_kind_gets_a_heap_sized_for_it() {
+        // (a frame's card and upload buffers in 32 MiB heaps, read-back's 51-54 MB in 16 MiB
+        // ones, so a few of them do not pin a heap's worth empty)
+        assert_eq!(size(Kind::Card), 32 << 20);
+        assert_eq!(size(Kind::Upload), 32 << 20);
+        assert_eq!(size(Kind::ReadBack), 16 << 20);
+        assert_eq!(size(Kind::Shared), 32 << 20);
+        // (a piece may fill its whole heap, and a heap is whole pieces)
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(most(kind), size(kind));
+            assert_eq!(size(kind) % STEP, 0);
+        }
+        // (the 128 MiB heaps of before are gone)
+        assert!(size(Kind::Card) < 128 << 20);
+    }
+
+    #[test]
+    fn the_fullest_heap_is_cut_from_first() {
+        // (a heap with pieces in it has fewer free bytes than an empty one, whose free bytes
+        // are all of it: the empty cushion is left for the next buffer)
+        let partial = size(Kind::Card) - STEP;
+        assert_eq!(fullest([(partial, 3usize), (size(Kind::Card), 7)].into_iter()), Some(3));
+        assert_eq!(fullest([(size(Kind::Card), 7), (partial, 3)].into_iter()), Some(3));
+        // (the fullest of three)
+        assert_eq!(fullest([(30 << 20, 0usize), (8 << 20, 1), (20 << 20, 2)].into_iter()), Some(1));
+        assert_eq!(fullest(std::iter::empty::<(u64, usize)>()), None);
+    }
+
+    #[test]
+    fn one_empty_heap_stays_as_the_cushion_however_long_it_is_idle() {
+        let t0 = Instant::now();
+        assert_eq!(release_plan([(true, Some(t0))], t0 + COOLDOWN * 10), []);
+        assert_eq!(release_plan([(true, None)], t0), []);
+    }
+
+    #[test]
+    fn a_second_empty_heap_goes_only_once_it_has_been_idle_for_the_cooldown() {
+        let t0 = Instant::now();
+        let heaps = [(true, Some(t0)), (true, Some(t0 + Duration::from_millis(500)))];
+        // (just emptied: the second stays, so a buffer made and let go each frame makes no heap)
+        assert_eq!(release_plan(heaps, t0 + Duration::from_millis(900)), []);
+        // (past the cooldown of the older one: it goes, the newer stays as the cushion)
+        assert_eq!(release_plan(heaps, t0 + COOLDOWN), [0]);
+        // (exactly at the cooldown)
+        assert_eq!(release_plan([(true, Some(t0)), (true, Some(t0))], t0 + COOLDOWN), [0]);
+    }
+
+    #[test]
+    fn a_burst_past_two_empty_heaps_gives_the_excess_up_at_once() {
+        let t0 = Instant::now();
+        let t = |ms| Some(t0 + Duration::from_millis(ms));
+        // (three, just emptied: the oldest goes at once, the two newest stay)
+        assert_eq!(release_plan([(true, t(2)), (true, t(0)), (true, t(1))], t0 + Duration::from_millis(3)), [1]);
+        // (four: the two oldest go, the two newest stay)
+        assert_eq!(
+            release_plan([(true, t(3)), (true, t(1)), (true, t(0)), (true, t(2))], t0 + Duration::from_millis(4)),
+            [2, 1]
+        );
+        // (and the second of those two ages out afterwards)
+        assert_eq!(
+            release_plan([(true, t(3)), (true, t(1)), (true, t(0)), (true, t(2))], t0 + COOLDOWN + Duration::from_millis(3)),
+            [2, 1, 3]
+        );
+    }
+
+    #[test]
+    fn a_heap_with_a_piece_in_it_is_never_let_go_of() {
+        let t0 = Instant::now();
+        // (the first is the oldest, but holds a piece: only the two empty ones are judged)
+        assert_eq!(release_plan([(false, Some(t0)), (true, Some(t0)), (true, Some(t0))], t0 + COOLDOWN), [1]);
+        assert_eq!(release_plan([(false, None), (false, None)], t0 + COOLDOWN * 10), []);
+        // (one taken again has no clock on it: it is the newest, and kept)
+        assert_eq!(release_plan([(true, Some(t0)), (false, None)], t0 + COOLDOWN * 10), []);
+    }
 }
