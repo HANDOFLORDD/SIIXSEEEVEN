@@ -489,7 +489,15 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                // A constant offset at or below the bound is what the clamp
+                // would give: it needs no `dx.op.binary` at all. (Most
+                // accesses carry one — 0, 4, 16, 64, a field's own offset —
+                // and each clamp was a call, a constant and an instruction
+                // the card ran per access.)
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && !self.m.const_i32(args[at]).is_some_and(|k| k <= most)
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -1281,6 +1289,19 @@ mod tests {
         s.m.call(block, f, all)
     }
 
+    /// The clamp [`Shader::op`] puts on a buffer offset, as the unoptimised
+    /// path made it: a constant at or below the bound is already what the
+    /// clamp gives, so it is the offset itself.
+    fn slow_clamp(s: &mut Shader, block: usize, off: V) -> V {
+        const MOST: u32 = 0x7fff_ffc0;
+        if s.m.const_i32(off).is_some_and(|k| k <= MOST) {
+            return off;
+        }
+        let i32t = s.t.i32;
+        let last = s.m.i32(MOST);
+        slow_op(s, block, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last])
+    }
+
     fn build_shader(use_fast: bool) -> Vec<u8> {
         let mut s = Shader::new(false);
         s.threads = Some([64, 1, 1]);
@@ -1301,8 +1322,7 @@ mod tests {
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+                let clamped = slow_clamp(&mut s, b, off);
                 slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
             };
             let v0 = s.m.extract(b, loaded, 0);
@@ -1313,13 +1333,16 @@ mod tests {
             };
             acc = s.m.bin(b, Bin::Add, sum, one);
         }
+        // (A constant offset below the bound takes no clamp; one that may be
+        // past it — `acc`, here — does: both paths make the same of both.)
         let store_off = s.m.i32(64);
-        if use_fast {
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
-        } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+        for off in [store_off, acc] {
+            if use_fast {
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, off, undef, acc, acc, acc, acc, mask, four]);
+            } else {
+                let clamped = slow_clamp(&mut s, b, off);
+                slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            }
         }
         s.m.terminate(b, Term::Ret);
         s.finish()

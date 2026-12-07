@@ -387,6 +387,15 @@ impl Module {
     pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
         self.constant(ty, Const::Int(v))
     }
+
+    /// `v`'s value as a 32-bit integer constant, if it is one.
+    pub fn const_i32(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        match self.consts.get(i as usize)?.1 {
+            Const::Int(x) => Some(x as u32),
+            _ => None,
+        }
+    }
     pub fn i32(&mut self, v: u32) -> V {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))

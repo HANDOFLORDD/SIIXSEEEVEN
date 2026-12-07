@@ -696,6 +696,58 @@ impl Module {
                     _ => None,
                 }
             }
+            // `dx.op.binary.i32(op, a, b)` for IMax (37), IMin (38), UMax (39)
+            // and UMin (40) of two constants is that constant: exact, and it
+            // takes the clamps the emitter puts on buffer offsets and heap
+            // indices out of every access whose offset is one (0, 4, 16, 64).
+            // A clamp of a clamp of the same kind is the tighter clamp —
+            // `UMin(UMin(x, c1), c2)` is `UMin(x, min(c1, c2))` — which is
+            // what a heap index the code bounds twice was costing.
+            Op::Call(f, ref args) if args.len() == 2 && self.funcs[f as usize].name == "dx.op.binary.i32" => {
+                // (The operands out of the instruction before anything is
+                // written back to it.)
+                let args = args.clone();
+                let (Some((_, op)), Some((bits, a)), Some((_, b))) =
+                    (self.int_k(args[0]), self.int_k(args[1]), self.int_k(args[2]))
+                else {
+                    return None;
+                };
+                if matches!(op, 37..=40) {
+                    let r = match op {
+                        37 => signed(bits, a).max(signed(bits, b)) as u64,
+                        38 => signed(bits, a).min(signed(bits, b)) as u64,
+                        39 => a.max(b),
+                        _ => a.min(b),
+                    };
+                    return Some(self.k(ty, bits, r));
+                }
+                if matches!(op, 39 | 40) {
+                    // (The inner call's operands, taken out before anything
+                    // is written back.)
+                    let nested = match args[1] {
+                        V::Inst(inner) => match &self.insts[inner as usize].op {
+                            Op::Call(inner_f, inner_args) if *inner_f == f && inner_args.len() == 2 => {
+                                match (self.int_k(inner_args[0]), self.int_k(inner_args[1])) {
+                                    (Some((_, inner_op)), Some((_, inner_c))) if inner_op == op => {
+                                        Some((inner_args[1], inner_c))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((subject, inner_c)) = nested {
+                        let tighter = if op == 40 { inner_c.min(b) } else { inner_c.max(b) };
+                        let most = self.k(ty, bits, tighter);
+                        self.insts[i as usize].op = Op::Call(f, vec![args[0], subject, most]);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                None
+            }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
