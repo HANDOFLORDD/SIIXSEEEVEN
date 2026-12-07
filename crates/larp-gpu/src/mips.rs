@@ -539,14 +539,38 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+/// `LARP_MIPS_PRECREATE` (default `true`): whether a detile makes the host
+/// texture its bytes go into, on the worker, before the drain names it — so
+/// the submit thread's `Host::mips_send` never places a resource itself.
+/// `0` (or `off`/`false`/`no`) puts the making back on the drain.
+fn parse_mips_precreate(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn mips_precreate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mips_precreate(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref());
+        tracing::info!(
+            on,
+            "mips: host textures are made by the detiling workers (LARP_MIPS_PRECREATE)"
+        );
+        on
+    })
+}
+
 /// The megabytes `LARP_MIP_BUDGET_MB` names a frame's mip changes: **none
 /// unless it is set to a positive number** (unset, unreadable or `0`: no
 /// bound, every change a submission has waits for is taken, as before the
 /// budget). Opt-in, because the estimate below counts a compressed format's
 /// pitch by its rows, which is up to four times what it copies, and a bound
 /// on a load's changes holds the title's textures back.
-fn parse_budget(value: Option<&str>) -> u64 {
-    value
+fn parse_budget(value: Option<&str>) -> u64 {    value
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0)
         .min(1 << 20)
@@ -1483,6 +1507,14 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // The texture the bytes are about to be copied into, made here — on
+        // the worker that detiled them, with no lock held (`detile`'s two
+        // callers are outside `MIPS` and `OPS`) — instead of on the submit
+        // thread inside `Host::mips_send`, where the placement could hold a
+        // whole submission (`LARP_MIPS_PRECREATE=0` keeps the old path).
+        if mips_precreate() {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -2915,7 +2947,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{parse_budget, within};
+    use super::{parse_budget, parse_mips_precreate, within};
 
     /// One change: two ops that copy something, then the show that ends it.
     fn change(bytes: u64) -> [(u64, bool); 3] {
@@ -3002,5 +3034,16 @@ mod budget_tests {
         let two = costs(&[change(3 << 20), change(4 << 20)]);
         assert_eq!(within(&two, 8 << 20), (6, 7 << 20));
         assert_eq!(within(&two, 6 << 20), (3, 3 << 20));
+    }
+    /// `LARP_MIPS_PRECREATE` is on unless it says otherwise: the workers
+    /// make the host textures, not the submit thread.
+    #[test]
+    fn the_precreation_is_on_unless_the_switch_says_no() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some(" true "), Some("2")] {
+            assert!(parse_mips_precreate(on), "{on:?} leaves it on");
+        }
+        for off in ["0", "off", "false", "no", " OFF ", "\tNo\n"] {
+            assert!(!parse_mips_precreate(Some(off)), "{off:?} turns it off");
+        }
     }
 }
