@@ -34,10 +34,11 @@
 //! is [`size`] of its kind (32 MiB, 16 for read-back memory), so a kind's
 //! slack is a heap's worth at most, not the 128 MiB heaps of before. A heap
 //! with every piece free is let go of, but for one spare of each kind kept
-//! empty for the next buffers, and a second one kept [`COOLDOWN`] (2 s) past
+//! empty for the next buffers, and a second one kept [`COOLDOWN`] (15 s) past
 //! its emptying: made and let go every frame, they would otherwise make and
 //! release a heap at the boundary, also while the card's use is past the
-//! layer's target, where it stays on a small card. A burst that leaves three
+//! layer's target, where it stays on a small card, and a lull in a drive
+//! would release a heap only to make it again seconds later. A burst that leaves three
 //! empty at once gives the extra up immediately (`release_plan`). So memory
 //! the reserved buffers give back is the card's again, but for one heap. A
 //! heap's number stays its own while it lives (pieces name it); a released
@@ -79,8 +80,9 @@ fn most(kind: Kind) -> u64 {
 
 /// How long a heap of a kind stays empty past its kind's cushion before it is let go of: a
 /// buffer made and let go each frame would otherwise make and release a heap at the boundary,
-/// sixty times a second ([`release_plan`]).
-const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+/// sixty times a second, and a lull in a drive (ten to twenty seconds between busy stretches)
+/// would release a heap the next stretch makes again ([`release_plan`]).
+const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -599,9 +601,14 @@ mod tests {
     #[test]
     fn a_second_empty_heap_goes_only_once_it_has_been_idle_for_the_cooldown() {
         let t0 = Instant::now();
+        // (long enough to ride a lull in a drive, not just one frame's boundary)
+        assert!(COOLDOWN >= Duration::from_secs(15));
         let heaps = [(true, Some(t0)), (true, Some(t0 + Duration::from_millis(500)))];
         // (just emptied: the second stays, so a buffer made and let go each frame makes no heap)
         assert_eq!(release_plan(heaps, t0 + Duration::from_millis(900)), []);
+        // (a ten second lull in a drive keeps it too: the heap to make it again would cost more
+        // than the bytes it holds)
+        assert_eq!(release_plan(heaps, t0 + Duration::from_secs(10)), []);
         // (past the cooldown of the older one: it goes, the newer stays as the cushion)
         assert_eq!(release_plan(heaps, t0 + COOLDOWN), [0]);
         // (exactly at the cooldown)

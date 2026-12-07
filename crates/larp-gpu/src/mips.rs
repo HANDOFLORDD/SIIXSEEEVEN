@@ -1739,8 +1739,20 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+///
+/// Below 8 GiB of target (8 GB cards, whose budget leaves a target of 6.0-7.5 GiB) the kept
+/// levels are a hot LRU for fast-driving revisits: a target/80 share, held between 64 and 96 MiB,
+/// about 82 MiB on the 8 GB card (the ceiling was target/24 clamped at 128-512 MiB, 273 MiB
+/// there, with 23,000-31,000 kept textures churning through anyway). Above it, a target/32 share
+/// between 96 and 384 MiB, so 12-24 GB cards still cache generously.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| {
+        if target <= 8 << 30 {
+            (target / 80).clamp(64 << 20, 96 << 20)
+        } else {
+            (target / 32).clamp(96 << 20, 384 << 20)
+        }
+    })
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1766,10 +1778,22 @@ mod kept_cap_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        // (8 GB card: the target is its budget less a sixteenth, ~6.0-7.5 GiB, and the ceiling a
+        // hot cache of ~82 MiB -- a target/80 share held between 64 and 96 MiB)
+        assert_eq!(kept_limit(0, None), 64 << 20);
+        assert_eq!(kept_limit(4096 << 20, None), 64 << 20);
+        assert_eq!(kept_limit(6144 << 20, None), (6144 << 20) / 80);
+        assert_eq!(kept_limit(6549 << 20, None), (6549 << 20) / 80);
+        assert_eq!(kept_limit(7680 << 20, None), 96 << 20);
+        assert_eq!(kept_limit(8 << 30, None), 96 << 20);
+        // (12-24 GB cards: a target/32 share between 96 and 384 MiB)
+        assert_eq!(kept_limit((8 << 30) + 1, None), (8192 << 20) / 32);
+        assert_eq!(kept_limit(12 << 30, None), 384 << 20);
+        assert_eq!(kept_limit(24 << 30, None), 384 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 384 << 20);
+        // (an explicit limit takes precedence, including none at all)
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(64 << 20)), 64 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }
 

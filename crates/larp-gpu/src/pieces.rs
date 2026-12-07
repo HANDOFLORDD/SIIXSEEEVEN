@@ -132,11 +132,14 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// buffer holds. Any one live piece pins a whole chunk, so 1 MiB (16 tiles)
+/// rather than 4: the sparse layer's own idle age (2 s) keeps that from
+/// turning into tile-map churn, and it is a whole number of tiles and of the
+/// 32 MiB heaps the chunks are cut from.
+const CHUNK: u64 = 1 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
-const UPLOAD: u64 = 32 << 20;
+const UPLOAD: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
@@ -1548,5 +1551,36 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHUNK, LARGE, OWN_UPLOAD, UPLOAD};
+
+    /// D3D12's tiled-resource tile: what `crate::sparse` maps a chunk in.
+    const TILE: u64 = 64 << 10;
+
+    #[test]
+    fn a_chunk_is_whole_tiles_and_whole_chunks_fill_a_slot() {
+        // (the sparse layer takes a chunk as one `heaps::tiles` piece, on 64 KiB, of the card's
+        // 32 MiB heaps, and rounds a reserved buffer up to whole chunks)
+        assert_eq!(CHUNK % TILE, 0);
+        assert_eq!(LARGE % CHUNK, 0);
+        assert!(CHUNK <= 32 << 20);
+        // (16 tiles: any one live piece pins 1 MiB, where 4 MiB chunks pinned four times that)
+        assert_eq!(CHUNK, 1 << 20);
+        assert_eq!(CHUNK / TILE, 16);
+    }
+
+    #[test]
+    fn the_upload_arena_is_bigger_than_the_piece_that_gets_its_own() {
+        // (a request over `OWN_UPLOAD` gets a buffer of its own, so the shared arena must hold
+        // more than that, in whole 16-byte units as `cut` counts them)
+        assert_eq!(OWN_UPLOAD, 8 << 20);
+        assert_eq!(UPLOAD, 16 << 20);
+        assert!(UPLOAD > OWN_UPLOAD);
+        assert_eq!(UPLOAD % 16, 0);
+        assert_eq!(OWN_UPLOAD % 16, 0);
     }
 }
