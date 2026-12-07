@@ -588,6 +588,135 @@ pub(crate) fn budget() -> u64 {
     })
 }
 
+/// Presents after which the world is entered and the wall-clock bound applies
+/// ([`time_budget_ms`]): about four to five seconds, covering the spawn-in
+/// textures and car meshes. Before it every change is drained unbounded, so
+/// nothing the player can see is held back (the black cars the byte budget
+/// caused).
+pub(crate) const WARMUP_PRESENTS: u64 = 120;
+
+/// Milliseconds a frame's mip changes may spend on the submitting thread
+/// unless told otherwise (`LARP_MIP_TIME_BUDGET_MS`).
+const DEFAULT_TIME_BUDGET_MS: u64 = 8;
+
+/// The largest `LARP_MIP_TIME_BUDGET_MS` honoured (a second: past it the
+/// bound is no bound worth having).
+const MOST_TIME_BUDGET_MS: u64 = 1000;
+
+/// The wall-clock milliseconds `LARP_MIP_TIME_BUDGET_MS` names a frame's mip
+/// changes: [`DEFAULT_TIME_BUDGET_MS`] unless it says otherwise, `0` (or
+/// `off`/`false`) for no bound, and the default for a value it cannot read.
+///
+/// A wall clock, not the bytes of [`budget`]: the byte estimate counts a
+/// compressed format's pitch by its rows, which is up to four times what it
+/// copies, so a byte budget either throttles far too late or (when small
+/// enough to bite) starves a load and shows black textures.
+fn parse_time_budget_ms(value: Option<&str>) -> u64 {
+    let Some(value) = value else { return DEFAULT_TIME_BUDGET_MS };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_TIME_BUDGET_MS;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<u64>() {
+            Ok(ms) => ms.min(MOST_TIME_BUDGET_MS),
+            Err(_) => DEFAULT_TIME_BUDGET_MS,
+        },
+    }
+}
+
+/// The wall-clock milliseconds a frame's mip changes may take, from
+/// `LARP_MIP_TIME_BUDGET_MS` (default [`DEFAULT_TIME_BUDGET_MS`], `0`: no
+/// bound).
+pub(crate) fn time_budget_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_time_budget_ms(std::env::var("LARP_MIP_TIME_BUDGET_MS").ok().as_deref());
+        tracing::info!(
+            ms,
+            "mips: the wall clock a frame's changes may take (LARP_MIP_TIME_BUDGET_MS, 0: no bound)"
+        );
+        ms
+    })
+}
+
+/// Whether a submission drains every change with no wall-clock bound: the
+/// switch is off (`time_budget_ms == 0`), the world is still being entered
+/// ([`WARMUP_PRESENTS`]), or the byte budget was asked for by name.
+pub(crate) fn drains_everything(presented: u64, time_budget_ms: u64, byte_budget: u64) -> bool {
+    time_budget_ms == 0 || presented < WARMUP_PRESENTS || byte_budget > 0
+}
+
+/// Microseconds `Host::mips_send` spent this frame, and the frame they were
+/// spent in: a frame is what a present begins, so a submission or seven of
+/// one frame share one budget instead of a budget each.
+static FRAME_MIPS_US: AtomicU64 = AtomicU64::new(0);
+static FRAME_MIPS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Adds `us` to what the frame `presented` has spent in mip changes.
+pub(crate) fn add_frame_us(presented: u64, us: u64) {
+    if FRAME_MIPS_FRAME.swap(presented, Relaxed) != presented {
+        FRAME_MIPS_US.store(us, Relaxed);
+    } else {
+        FRAME_MIPS_US.fetch_add(us, Relaxed);
+    }
+}
+
+/// What the frame `presented` has spent in mip changes so far.
+pub(crate) fn frame_spent_us(presented: u64) -> u64 {
+    if FRAME_MIPS_FRAME.load(Relaxed) == presented { FRAME_MIPS_US.load(Relaxed) } else { 0 }
+}
+
+/// What is left of the frame `presented`'s wall clock for one submission.
+pub(crate) fn remaining_us(presented: u64, budget_ms: u64) -> u64 {
+    (budget_ms * 1000).saturating_sub(frame_spent_us(presented))
+}
+
+/// How many of a queue's ops its first whole change is (`0`: none complete
+/// yet). A change is its uploads and copies through the [`Op::Shows`] that
+/// ends it; ops before any show belong to a change a worker is still
+/// finishing, and are never taken alone (a half-made texture would show).
+fn first_change(costs: &[(u64, bool)]) -> usize {
+    match costs.iter().position(|&(_, ends)| ends) {
+        Some(end) => end + 1,
+        None => 0,
+    }
+}
+
+/// How many of a queue's leading ops are shows alone (a kept texture bound
+/// at once: no bytes to copy).
+fn leading_shows(costs: &[(u64, bool)]) -> usize {
+    costs.iter().take_while(|&&(_, ends)| ends).count()
+}
+
+/// The queue's first whole change: its uploads and copies through the
+/// [`Op::Shows`] that names the handle's new texture, taken together. `None`
+/// while no change is complete yet (a worker has queued a change's upload and
+/// not its show: taking those bytes alone would show a half-made texture, so
+/// they wait for the change to finish).
+pub(crate) fn take_one_change() -> Option<Vec<Op>> {
+    let mut queue = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let costs: Vec<(u64, bool)> =
+        queue.iter().map(|op| (0, matches!(op, Op::Shows { .. }))).collect();
+    let count = first_change(&costs);
+    if count == 0 {
+        return None;
+    }
+    Some(queue.drain(..count).collect())
+}
+
+/// The queue's leading changes that are a show alone (a kept texture bound at
+/// once: no bytes to copy, microseconds to record). Taken even past a frame's
+/// wall clock, so binds never wait behind a budget.
+pub(crate) fn take_shows_only() -> Vec<Op> {
+    let mut queue = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let costs: Vec<(u64, bool)> =
+        queue.iter().map(|op| (0, matches!(op, Op::Shows { .. }))).collect();
+    let count = leading_shows(&costs);
+    queue.drain(..count).collect()
+}
+
 /// Bytes taken this frame, and the frame they were taken in: a frame is
 /// what a present begins, so a submission or seven of one frame share one
 /// budget, and a burst of changes spans frames instead of stalling one.
@@ -2947,7 +3076,10 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{parse_budget, parse_mips_precreate, within};
+    use super::{
+        WARMUP_PRESENTS, add_frame_us, drains_everything, first_change, leading_shows, parse_budget,
+        parse_mips_precreate, parse_time_budget_ms, remaining_us, within,
+    };
 
     /// One change: two ops that copy something, then the show that ends it.
     fn change(bytes: u64) -> [(u64, bool); 3] {
@@ -3045,5 +3177,85 @@ mod budget_tests {
         for off in ["0", "off", "false", "no", " OFF ", "\tNo\n"] {
             assert!(!parse_mips_precreate(Some(off)), "{off:?} turns it off");
         }
+    }
+
+    /// `LARP_MIP_TIME_BUDGET_MS`: eight milliseconds unless it says otherwise,
+    /// zero for no bound, the default for a value it cannot read.
+    #[test]
+    fn the_wall_clock_budget_is_eight_milliseconds_unless_told_otherwise() {
+        assert_eq!(parse_time_budget_ms(None), 8);
+        assert_eq!(parse_time_budget_ms(Some("")), 8);
+        assert_eq!(parse_time_budget_ms(Some("   ")), 8);
+        for off in ["0", "off", "OFF", "false", "no", " Off "] {
+            assert_eq!(parse_time_budget_ms(Some(off)), 0, "{off:?} is no bound");
+        }
+        assert_eq!(parse_time_budget_ms(Some("12")), 12);
+        assert_eq!(parse_time_budget_ms(Some(" 4 ")), 4);
+        for bad in ["lots", "-4", "8.5", "0x10"] {
+            assert_eq!(parse_time_budget_ms(Some(bad)), 8, "{bad:?} is the default");
+        }
+        // (past a second the bound is no bound worth having)
+        assert_eq!(parse_time_budget_ms(Some("99999")), 1000);
+    }
+
+    /// The world's entry is never throttled, and neither is a run that asked
+    /// for the old byte budget.
+    #[test]
+    fn warmup_and_the_byte_budget_drain_everything() {
+        assert!(drains_everything(0, 8, 0), "the first frames of the world");
+        assert!(drains_everything(WARMUP_PRESENTS - 1, 8, 0), "the last warm-up present");
+        assert!(!drains_everything(WARMUP_PRESENTS, 8, 0), "steady state is bounded");
+        assert!(!drains_everything(10_000, 8, 0));
+        assert!(drains_everything(10_000, 0, 0), "the switch is off");
+        assert!(drains_everything(10_000, 8, 8 << 20), "the byte budget was asked for");
+    }
+
+    /// One change is its uploads and copies through the show that ends it,
+    /// and is never cut short: the next change waits for its own show.
+    #[test]
+    fn a_change_is_taken_through_its_show_only() {
+        // [Upload, Upload, Shows, Upload, Shows]
+        let queue = [(1 << 20, false), (1 << 20, false), (0, true), (1 << 20, false), (0, true)];
+        assert_eq!(first_change(&queue), 3, "the first change: two uploads and its show");
+        assert_eq!(first_change(&queue[3..]), 2, "the second: one upload and its show");
+        // (a change a worker is still finishing: its upload alone does not go)
+        assert_eq!(first_change(&queue[..2]), 0);
+        assert_eq!(first_change(&[]), 0);
+        // (a show at the front is a change of its own: a kept texture bound)
+        assert_eq!(first_change(&[(0, true), (1 << 20, false), (0, true)]), 1);
+    }
+
+    /// Past the frame's wall clock the instant binds still go: a show with no
+    /// bytes to copy costs microseconds.
+    #[test]
+    fn the_instant_binds_go_even_past_the_budget() {
+        let queue = [(0, true), (0, true), (1 << 20, false), (0, true)];
+        assert_eq!(leading_shows(&queue), 2);
+        assert_eq!(leading_shows(&queue[2..]), 0, "an upload first: nothing instant");
+        assert_eq!(leading_shows(&[]), 0);
+    }
+
+    /// A frame's budget is shared by its submissions and begins again at the
+    /// next present (the frame the accounting is keyed by).
+    #[test]
+    fn a_frames_clock_is_shared_by_its_submissions_and_begins_again() {
+        // (a frame number no other test uses)
+        let frame = 7_000_123;
+        assert_eq!(remaining_us(frame, 8), 8000, "no submission yet");
+        add_frame_us(frame, 3_000);
+        assert_eq!(remaining_us(frame, 8), 5000);
+        // (a second submission of the same frame: what the first one spent)
+        add_frame_us(frame, 5_500);
+        assert_eq!(remaining_us(frame, 8), 0, "the frame's clock is spent");
+        // (a third: nothing left, and it never goes below zero)
+        add_frame_us(frame, 1_000);
+        assert_eq!(remaining_us(frame, 8), 0);
+        // (the next present begins a whole budget again)
+        assert_eq!(remaining_us(frame + 1, 8), 8000);
+        add_frame_us(frame + 1, 2_000);
+        assert_eq!(remaining_us(frame + 1, 8), 6000);
+        // (the accounting follows the newest present: the older frame reads
+        // as unspent, which is what a late present of it would start from)
+        assert_eq!(remaining_us(frame, 8), 8000);
     }
 }
