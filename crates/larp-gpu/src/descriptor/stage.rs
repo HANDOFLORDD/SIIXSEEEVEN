@@ -1,4 +1,4 @@
-//! Host views made once per record, for the lists of view slots a draw's
+﻿//! Host views made once per record, for the lists of view slots a draw's
 //! tables are read through (`crate::draw`, `table_lists`).
 //!
 //! The title makes a view once, when it makes the resource, and a draw
@@ -136,9 +136,21 @@ use crate::object::This;
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+/// the submitting thread looks. A view is kept [`IDLE_FRAMES`] frames (1â€“3
+/// seconds at the title's frame times, 2.4 s at 25 fps), so a camera spun a
+/// full circle in heavy foliage keeps the views of the side it turned away
+/// from â€” the sweep does not evict them and bump the round of changes that
+/// busts `State::stand`'s carried `from_before` across every recording
+/// thread. Looked for every [`SWEEP_FRAMES`].
+///
+/// The region is the staging slice of the shader-visible view heap
+/// ([`use_region`]): thousands of slots, taken a [`BLOCK`] at a time by each
+/// recording thread. The retained views a slow 360Â° pan holds number in the
+/// hundreds (a view is made once per distinct record and kept, not per
+/// draw), so sixty frames of them sit far inside the region, and a zone the
+/// title has left is still reclaimed â€” a second or two later than before.
+const IDLE_FRAMES: u64 = 60;
+const SWEEP_FRAMES: u64 = 20;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2552,4 +2564,20 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+#[cfg(test)]
+mod cadence_tests {
+    use super::{IDLE_FRAMES, SWEEP_FRAMES};
+
+    /// The retention outlasts a 360° pan: 60 frames is more than two seconds
+    /// even at 25 fps, the sweep runs a third as often, and the window is
+    /// whole sweeps.
+    #[test]
+    fn views_are_kept_for_a_spin_and_swept_less_often() {
+        assert!(IDLE_FRAMES >= 60, "60 frames of retention");
+        assert!(SWEEP_FRAMES > 4, "not swept every four frames");
+        assert_eq!(IDLE_FRAMES % SWEEP_FRAMES, 0, "a whole number of sweeps");
+        const FPS_25: u64 = 25;
+        assert!(IDLE_FRAMES / FPS_25 >= 2, "two seconds of retention at 25 fps");
+    }
 }

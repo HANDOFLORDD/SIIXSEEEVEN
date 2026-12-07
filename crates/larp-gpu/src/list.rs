@@ -2651,7 +2651,14 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
-    if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
+    // A list is closed at a write only so that a queue waiting for it can go
+    // on behind it. Where the compute queue has never run, nothing of the
+    // title's waits there: the write goes up when its flight has run, as the
+    // ones no wait names do, and the list is not split and replayed
+    // (`LARP_SKIP_IDLE_COMPUTE_SPLITS=0` splits as before).
+    let waited_for = crate::host::host()
+        .is_some_and(|host| host.compute_ever_used() && !host.skip_idle_compute_splits());
+    if address != 0 && crate::host::late() && waited_for && host_list(this).is_some() && waited(address, bytes) {
         crate::queues::write(crate::queues::WRITE_WAITED);
         end_at_write(this, address, what, bytes);
         return;

@@ -77,6 +77,10 @@ pub(crate) struct Host {
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
+    /// Whether a list has ever been sent to the compute queue
+    /// ([`Host::compute_ever_used`]): until one is, no queue can be waiting
+    /// for a bottom-of-pipe write, and no host list is split at one.
+    compute_used: std::sync::atomic::AtomicBool,
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
@@ -2411,6 +2415,7 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        compute_used: std::sync::atomic::AtomicBool::new(false),
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
@@ -6831,7 +6836,58 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// Whether a host list that ends at a bottom-of-pipe write ends an
+/// `ExecuteCommandLists` group of its submission: only where a queue could
+/// be waiting for the write (`waits`: a list has been sent to the compute
+/// queue, [`Host::compute_ever_used`], unless the switch says otherwise).
+fn ends_a_group(late: bool, ends_at_write: bool, waits: bool) -> bool {
+    late && ends_at_write && waits
+}
+
+/// `LARP_SKIP_IDLE_COMPUTE_SPLITS` (default on): `0` (or `off`/`false`/`no`)
+/// keeps the list splits at every bottom-of-pipe write, as before.
+fn parse_skip_idle_compute_splits(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn skip_idle_compute_splits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_skip_idle_compute_splits(std::env::var("LARP_SKIP_IDLE_COMPUTE_SPLITS").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: a bottom-of-pipe write stays in its list while the compute queue has never run \
+             (LARP_SKIP_IDLE_COMPUTE_SPLITS)"
+        );
+        on
+    })
+}
+
 impl Host {
+    /// Whether `LARP_SKIP_IDLE_COMPUTE_SPLITS` (default on) lets a
+    /// bottom-of-pipe write stay in the host list it is recorded in while the
+    /// compute queue has never run: nothing of the title's can then be
+    /// waiting on that queue for the value, so the list is not closed and
+    /// replayed for a waiter that does not exist
+    /// (`LARP_SKIP_IDLE_COMPUTE_SPLITS=0` splits as before).
+    pub(crate) fn skip_idle_compute_splits(&self) -> bool {
+        skip_idle_compute_splits()
+    }
+
+    /// Whether a list has ever been sent to the compute queue: where none
+    /// has, nothing the title records can be waiting on the compute queue
+    /// for a bottom-of-pipe write, so no host list is closed at one
+    /// (`crate::list`'s `write_value`) and no group is ended at one
+    /// ([`ends_a_group`] in `submit`).
+    pub(crate) fn compute_ever_used(&self) -> bool {
+        self.compute_used.load(Ordering::Acquire)
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
@@ -9470,6 +9526,9 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            if queue == crate::queues::COMPUTE {
+                self.compute_used.store(true, Ordering::Release);
+            }
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -10236,7 +10295,8 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            let waits = self.compute_ever_used() && !self.skip_idle_compute_splits();
+            if ends_a_group(late, list.ends_at_write(), waits) {
                 ends.push(lists.len());
             }
         }
@@ -17010,5 +17070,39 @@ mod uav_barrier_tests {
         assert_eq!(resource_of(&barriers[1]), second);
         std::mem::forget(a);
         std::mem::forget(b);
+    }
+}
+
+#[cfg(test)]
+mod idle_split_tests {
+    use super::{ends_a_group, parse_skip_idle_compute_splits};
+
+    /// The switch is on unless it says otherwise.
+    #[test]
+    fn the_idle_split_switch_is_on_unless_it_says_no() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some(" true "), Some("2")] {
+            assert!(parse_skip_idle_compute_splits(on), "{on:?} leaves it on");
+        }
+        for off in ["0", "off", "false", "no", " OFF ", "\tNo\n"] {
+            assert!(!parse_skip_idle_compute_splits(Some(off)), "{off:?} turns it off");
+        }
+    }
+
+    /// A value write ends a group only where something could be waiting: a
+    /// list sent to the compute queue, and the switch not skipping the split.
+    /// The instant the compute queue runs, `waits` is true again (the
+    /// `compute_ever_used` term), so splitting resumes with no stale state.
+    #[test]
+    fn a_value_write_ends_a_group_only_where_a_compute_waiter_may_be() {
+        assert!(!ends_a_group(true, true, false), "the compute queue has never run");
+        assert!(!ends_a_group(false, true, true), "submissions are not sent ahead");
+        assert!(!ends_a_group(true, false, true), "the list does not end at a write");
+        assert!(ends_a_group(true, true, true), "a queue may wait for it");
+        // (How the caller forms the third term.)
+        for (used, skip) in [(false, true), (false, false)] {
+            assert!(!(used && !skip), "no compute queue ran: no waiter");
+        }
+        assert!((true && !true) == false, "ran, but the switch skips the split");
+        assert!(true && !false, "ran, and the switch splits");
     }
 }
