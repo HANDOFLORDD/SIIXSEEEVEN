@@ -1,4 +1,4 @@
-//! Streamed mip levels held on the card only, under handles.
+﻿//! Streamed mip levels held on the card only, under handles.
 //!
 //! The title's mip streaming kept the address of a range of its memory in a
 //! texture's memory field (+0x18) and in a job entry, read the levels' bytes
@@ -539,9 +539,98 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+/// Bytes of a frame's mip changes copied on the graphics queue, from
+/// `LARP_MIP_BUDGET_MB` (8 MiB; `0`: no bound, as before this).
+pub(crate) fn budget() -> u64 {
+    const MB: u64 = 8;
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("LARP_MIP_BUDGET_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(MB);
+        let bytes = mb.saturating_mul(1 << 20);
+        tracing::info!(bytes, "mips: the bytes of changes a frame copies (LARP_MIP_BUDGET_MB)");
+        bytes
+    })
+}
+
+/// Bytes taken this frame, and the frame they were taken in: a frame is
+/// what a present begins, so a submission or seven of one frame share one
+/// budget, and a burst of changes spans frames instead of stalling one.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+static TAKEN_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The bytes `op` copies on the card: an upload's footprints, a copy's
+/// subresources (64 KiB each: a level of a texture at least, which also
+/// keeps a frame's count of copies down), nothing for a show.
+fn op_bytes(op: &Op) -> u64 {
+    match op {
+        Op::Upload { copies, .. } => copies
+            .iter()
+            .map(|(_, footprint)| {
+                let f = &footprint.Footprint;
+                u64::from(f.RowPitch).saturating_mul(u64::from(f.Height).max(1))
+            })
+            .sum(),
+        Op::Copy { subresources, .. } => (subresources.len() as u64) * (64 << 10),
+        Op::Shows { .. } => 0,
+    }
+}
+
+/// The ops to take of a queue whose costs are `(bytes, ends a change)`,
+/// within `remaining` bytes (`0`: all of it): whole changes, in order, and
+/// one complete change at least when there is one, so a change larger than
+/// the budget takes a frame of its own instead of never.
+fn within(costs: &[(u64, bool)], remaining: u64) -> (usize, u64) {
+    if remaining == 0 {
+        return (costs.len(), costs.iter().map(|&(bytes, _)| bytes).sum());
+    }
+    let (mut count, mut taken) = (0, 0u64);
+    let mut change_bytes = 0u64;
+    for (i, &(bytes, ends)) in costs.iter().enumerate() {
+        change_bytes += bytes;
+        if !ends {
+            continue;
+        }
+        if count > 0 && taken + change_bytes > remaining {
+            break;
+        }
+        count = i + 1;
+        taken += change_bytes;
+        change_bytes = 0;
+    }
+    (count, taken)
+}
+
+/// What the submission about to start takes of the queue: whole changes in
+/// the order they were made, within the frame's `max_bytes` (`0`: all of
+/// them). A change is taken through its [`Op::Shows`]: its uploads, its
+/// copies and the handle's new texture are never split across two
+/// submissions. The frame's bytes are counted across its submissions and
+/// begin again at a present; nothing is bounded before the first present
+/// (the title's load, which must not be slowed).
+pub(crate) fn take_budgeted(max_bytes: u64) -> Vec<Op> {
+    let mut queue = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let presented = crate::queue::presented();
+    if TAKEN_FRAME.swap(presented, Relaxed) != presented {
+        TAKEN.store(0, Relaxed);
+    }
+    let remaining = if max_bytes == 0 || presented == 0 {
+        0
+    } else {
+        max_bytes.saturating_sub(TAKEN.load(Relaxed))
+    };
+    let costs: Vec<(u64, bool)> = queue
+        .iter()
+        .map(|op| (op_bytes(op), matches!(op, Op::Shows { .. })))
+        .collect();
+    let (count, bytes) = within(&costs, remaining);
+    if count == 0 {
+        return Vec::new();
+    }
+    TAKEN.fetch_add(bytes, Relaxed);
+    queue.drain(..count).collect()
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -2812,5 +2901,81 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::within;
+
+    /// One change: two ops that copy something, then the show that ends it.
+    fn change(bytes: u64) -> [(u64, bool); 3] {
+        [(bytes / 2, false), (bytes - bytes / 2, false), (0, true)]
+    }
+
+    fn costs(changes: &[[(u64, bool); 3]]) -> Vec<(u64, bool)> {
+        changes.iter().flatten().copied().collect()
+    }
+
+    /// Three 5 MiB changes under an 8 MiB budget: the first goes, the other
+    /// two stay, in order, for the frames after this one.
+    #[test]
+    fn the_frame_budget_takes_whole_changes_and_leaves_the_rest() {
+        let three = costs(&[change(5 << 20), change(5 << 20), change(5 << 20)]);
+        let (count, bytes) = within(&three, 8 << 20);
+        assert_eq!(count, 3);
+        assert_eq!(bytes, 5 << 20);
+        // The queue keeps the rest from its fourth op on, in the order made.
+        assert_eq!(three[count..].len(), 6);
+        let (count, bytes) = within(&three[count..], 8 << 20);
+        assert_eq!((count, bytes), (3, 5 << 20));
+        let (count, bytes) = within(&three[6..], 8 << 20);
+        assert_eq!((count, bytes), (3, 5 << 20));
+    }
+
+    /// A change larger than the whole budget goes all the same: it takes a
+    /// frame of its own rather than never.
+    #[test]
+    fn a_change_larger_than_the_budget_still_goes() {
+        let big = costs(&[change(16 << 20), change(1 << 20)]);
+        let (count, bytes) = within(&big, 8 << 20);
+        assert_eq!(count, 3, "the 16 MiB change, through its show");
+        assert_eq!(bytes, 16 << 20);
+        // And the next budget takes the one after it.
+        assert_eq!(within(&big[count..], 8 << 20), (3, 1 << 20));
+    }
+
+    /// One change is never split: an upload alone, without its copies and
+    /// the show under it, is not taken even where it would fit.
+    #[test]
+    fn a_change_is_taken_through_its_show_or_not_at_all() {
+        // Two uploads and a copy, then the show: only the whole is a change.
+        let ops = [(1 << 20, false), (1 << 20, false), (1 << 20, false), (0, true)];
+        // The first change goes whole, past the budget too: a change leads a
+        // frame rather than starve.
+        assert_eq!(within(&ops, 1 << 20), (4, 3 << 20));
+        assert_eq!(within(&ops, 3 << 20), (4, 3 << 20));
+        // A change still being made (nothing ends it) waits for its show.
+        let undone = [(1 << 20, false), (1 << 20, false)];
+        assert_eq!(within(&undone, 8 << 20), (0, 0));
+        assert_eq!(within(&undone, 0), (2, 2 << 20), "unbounded takes what is there");
+    }
+
+    /// `LARP_MIP_BUDGET_MB=0` is no bound at all, as before this.
+    #[test]
+    fn no_budget_takes_the_whole_queue() {
+        let all = costs(&[change(5 << 20), change(5 << 20), change(5 << 20)]);
+        assert_eq!(within(&all, 0), (9, 15 << 20));
+        assert_eq!(within(&[], 0), (0, 0));
+        assert_eq!(within(&[], 8 << 20), (0, 0));
+    }
+
+    /// Two changes that fit together are taken together; a third that does
+    /// not stays for the next frame.
+    #[test]
+    fn changes_are_taken_up_to_the_budget_not_one_at_a_time() {
+        let two = costs(&[change(3 << 20), change(4 << 20)]);
+        assert_eq!(within(&two, 8 << 20), (6, 7 << 20));
+        assert_eq!(within(&two, 6 << 20), (3, 3 << 20));
     }
 }
