@@ -636,7 +636,61 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The range flags of the one-view table of `slot`: its descriptors are the
+/// layer's own slots of a bound view heap, written again as a list is
+/// recorded, so they stay volatile; the bytes a table of the stage's lists
+/// points at are the list's scratch, written by the CPU before the list is
+/// sent and never by a shader, so those may be told static while set.
+fn table_range_flags(uav: bool, slot: u8, static_data: bool) -> D3D12_DESCRIPTOR_RANGE_FLAGS {
+    let mut flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+    if static_data && !uav && slot == larp_shader::emit::SLOT_TABLES {
+        flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+    } else {
+        flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+    }
+    flags
+}
+
+/// The flags of the root descriptor of `slot` of `kind`: the data of a root
+/// constant view does not change while the descriptor is set on a list —
+/// Root Signature 1.0's meaning of a root descriptor, which the console gives
+/// the title — and the layer's own read-only tables (the strides and raw view
+/// shifts of the view heap, the directory of title memory by address) are
+/// written by the CPU alone. Everything else is the title's memory, which its
+/// shaders may write, and stays volatile.
+///
+/// A constant cache the driver keeps these in is what a shader's loads of
+/// them read without a global load's scoreboard stall, every warp of every
+/// draw.
+fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8, static_data: bool) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    let immutable = match kind {
+        D3D12_ROOT_PARAMETER_TYPE_CBV => true,
+        D3D12_ROOT_PARAMETER_TYPE_SRV => {
+            slot == larp_shader::emit::SLOT_SHIFTS
+                || slot == larp_shader::emit::SLOT_STRIDES
+                || slot == larp_shader::emit::SLOT_MEMORY
+        }
+        // The title's root unordered accesses, and ours (the fault notes,
+        // the ray-tracing counters): shaders write them.
+        _ => false,
+    };
+    if static_data && immutable {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    } else {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+    }
+}
+
 impl HostPipeline {
+    /// Whether the layer's own root descriptors and its table of one view
+    /// tell the driver their data does not change while they are set on a
+    /// list ([`root_descriptor_flags`]): on, but for `LARP_ROOT_STATIC=0`,
+    /// which keeps every one volatile for an A/B without a rebuild.
+    fn root_static() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::perf_flags::env_bool(&ON, "LARP_ROOT_STATIC", "root descriptors' data static while set")
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -778,8 +832,7 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                            Flags: table_range_flags(uav, slot, HostPipeline::root_static()),
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -803,7 +856,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot, HostPipeline::root_static()),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1435,5 +1488,72 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod root_flag_tests {
+    use super::*;
+
+    const STATIC: D3D12_ROOT_DESCRIPTOR_FLAGS = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+    const VOLATILE: D3D12_ROOT_DESCRIPTOR_FLAGS = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+
+    /// The layer's immutable tables, and the title's root constant views
+    /// (Root Signature 1.0's meaning of a root descriptor), tell the driver
+    /// their data is static while set; the title's root SRVs and every
+    /// access shaders write stay volatile.
+    #[test]
+    fn only_the_tables_shaders_never_write_are_static_while_set() {
+        for slot in [larp_shader::emit::SLOT_STRIDES, larp_shader::emit::SLOT_SHIFTS, larp_shader::emit::SLOT_MEMORY] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, true),
+                STATIC,
+                "the layer's table {slot} is CPU-written alone"
+            );
+        }
+        assert_eq!(root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, 0, true), STATIC);
+        assert_eq!(root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, 3, true), STATIC);
+        // The title's own root SRV, whose bytes its shaders may write.
+        assert_eq!(root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, 5, true), VOLATILE);
+        // Every unordered access: the title's, the fault notes, the counters.
+        for slot in [0, larp_shader::emit::SLOT_FAULTS, larp_shader::emit::sites::SLOT_RT_COUNTS] {
+            assert_eq!(root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot, true), VOLATILE);
+        }
+    }
+
+    /// `LARP_ROOT_STATIC=0` leaves every root descriptor volatile, as before.
+    #[test]
+    fn the_switch_leaves_every_root_descriptor_volatile() {
+        for kind in [
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+        ] {
+            for slot in [0, larp_shader::emit::SLOT_STRIDES, larp_shader::emit::SLOT_TABLES] {
+                assert_eq!(root_descriptor_flags(kind, slot, false), VOLATILE);
+            }
+        }
+        assert_eq!(
+            table_range_flags(false, larp_shader::emit::SLOT_TABLES, false),
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+        );
+    }
+
+    /// The stage's table of lists holds the list's scratch, which no shader
+    /// writes; its descriptor stays volatile (a slot of the bound heap is
+    /// written again as a list is recorded), as does every UAV table's.
+    #[test]
+    fn the_table_of_lists_is_static_in_its_data_alone() {
+        assert_eq!(
+            table_range_flags(false, larp_shader::emit::SLOT_TABLES, true),
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+        let volatile = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        // A title root UAV's table: title memory, which shaders write.
+        assert_eq!(table_range_flags(true, 7, true), volatile);
+        // An SRV table other than the lists': none is made, and if one were,
+        // its data is the title's.
+        assert_eq!(table_range_flags(false, 7, true), volatile);
     }
 }
