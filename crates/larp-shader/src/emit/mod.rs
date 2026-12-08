@@ -200,6 +200,8 @@ pub fn shader_opt() -> u32 {
 thread_local! {
     pub(crate) static TEST_OPT_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_ELIDE_SELECTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_SPLIT_I64_CMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The structural shader optimizer (`LARP_SHADER_OPT_V2`): off unless the
@@ -260,6 +262,56 @@ pub fn opt_v2_mask() -> u32 {
 
 pub(crate) fn opt_v2_bit(bit: u32) -> bool {
     opt_v2() && (opt_v2_mask() & bit) != 0
+}
+
+/// `LARP_SHADER_ELIDE_SELECTS`: the clean-up's intra-block elision of masked
+/// selects that are dead when their mask is false (`bitcode::opt::
+/// elide_masked_selects`). On by default; `0`, `off`, `false` or `no` leaves
+/// it out for an A/B, and the value is part of the shader cache's key
+/// (`larp-gpu`'s `shader_cache`), so neither run is served the other's
+/// translations.
+pub fn elide_selects() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ELIDE_SELECTS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_out(std::env::var("LARP_SHADER_ELIDE_SELECTS").ok().as_deref()))
+}
+
+/// `LARP_SHADER_SPLIT_I64_CMP`: the clean-up's split of 64-bit pair
+/// equality/inequality comparisons into native 32-bit ones (`bitcode::opt::
+/// split_i64_pair_eq`). On by default, as [`elide_selects`] is.
+pub fn split_i64_cmp() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SPLIT_I64_CMP.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_out(std::env::var("LARP_SHADER_SPLIT_I64_CMP").ok().as_deref()))
+}
+
+/// A structural pass' opt-out switch: on unless it says `0`, `off`, `false`
+/// or `no` (case and surrounding whitespace ignored, as cmd keeps them).
+fn parse_opt_out(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+#[cfg(test)]
+mod structural_switch_tests {
+    use super::parse_opt_out;
+
+    #[test]
+    fn a_structural_pass_is_on_unless_the_switch_says_off() {
+        for on in [None, Some(""), Some("   "), Some("1"), Some("on"), Some(" TRUE "), Some("yes"), Some("2")] {
+            assert!(parse_opt_out(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some(" FALSE "), Some("No")] {
+            assert!(!parse_opt_out(off), "{off:?}");
+        }
+    }
 }
 
 /// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` lowering
