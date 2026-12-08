@@ -2787,6 +2787,20 @@ impl Module {
                     }
                 }
             } else {
+                // Never speculatively hoist a dynamic `nonUniformIndex = false`
+                // `createHandleFromHeap` out of conditional branches into `lca`:
+                // widening the active lane mask violates SM 6.6 wave-uniformity
+                // (`WaveReadLaneFirst` / `R2UR` reads lane 0's slot from an
+                // inactive branch). Constant-index handles, explicit
+                // `nonUniformIndex = true` handles, and `annotateHandle` on an
+                // already-dominating handle remain safe to hoist.
+                if target_name == "dx.op.createHandleFromHeap" {
+                    let index_const = args.get(1).is_some_and(|v| matches!(v, V::Const(_)));
+                    let non_uniform = args.get(3).is_some_and(|&v| self.int_k(v) == Some((1, 1)));
+                    if !index_const && !non_uniform {
+                        continue;
+                    }
+                }
                 // Hoist the first occurrence to the end of `lca`'s body (strictly after
                 // all `phis` and `body` definitions in `lca`, and strictly before `lca.term`).
                 let keep_id = occs[0].2;
@@ -3047,11 +3061,11 @@ impl Module {
             let mut extracts = Vec::with_capacity(load_users[c].len());
             let mut ok = true;
             for &u in &load_users[c] {
-                let Op::Extract(V::Inst(base), _) = self.insts[u as usize].op else {
+                let Op::Extract(V::Inst(base), lane) = self.insts[u as usize].op else {
                     ok = false;
                     break;
                 };
-                if base != load {
+                if base != load || lane >= 4 {
                     ok = false;
                     break;
                 }
@@ -3294,13 +3308,14 @@ impl Module {
                                      old_is_f32: bool,
                                      keep_id: u32,
                                      keep_is_f32: bool,
-                                     lane: u32| {
+                                     lane: u32,
+                                     track_keep: bool| {
                     let uses = std::mem::take(&mut extract0_uses[old_id as usize]);
                     if old_is_f32 == keep_is_f32 {
                         for &ex in &uses {
                             module.insts[ex as usize].op = Op::Extract(V::Inst(keep_id), lane);
                         }
-                        if lane == 0 && old_id != keep_id {
+                        if track_keep && lane == 0 && old_id != keep_id {
                             extract0_uses[keep_id as usize].extend(uses);
                         }
                     } else if !uses.is_empty() {
@@ -3312,7 +3327,7 @@ impl Module {
                             flags: 0,
                         });
                         inserts_after.entry(keep_id).or_default().push(new_ex);
-                        if lane == 0 && old_id != keep_id {
+                        if track_keep && lane == 0 && old_id != keep_id {
                             extract0_uses[keep_id as usize].push(new_ex);
                         }
                         for &ex in &uses {
@@ -3345,6 +3360,7 @@ impl Module {
                                 keep.id,
                                 keep.is_f32,
                                 0,
+                                true,
                             );
                             removed[cand.id as usize] = true;
                             *changed = true;
@@ -3418,6 +3434,7 @@ impl Module {
                                     earliest_id,
                                     earliest.is_f32,
                                     m as u32,
+                                    false,
                                 );
                                 if old.id != earliest_id {
                                     removed[old.id as usize] = true;
@@ -6207,5 +6224,149 @@ mod opt_v2_tests {
         assert_eq!(masks("dx.op.rawBufferLoad.f32", h1), vec![1], "the .i32 load became .f32");
         assert_eq!(masks("dx.op.rawBufferLoad.i32", h2), vec![1], "the .f32 load became .i32");
         assert_eq!(masks("dx.op.rawBufferLoad.f32", h3), vec![3], "the mixed-lane load keeps .f32");
+    }
+
+    /// Regression for Cycle 15 `vectorize_raw_loads`: when offset `+4` is
+    /// emitted BEFORE offset `+0`, `earliest` is at lane 1 (`m = 1`). Lane 0's
+    /// redirected uses must NEVER be appended onto `extract0_uses[earliest]`
+    /// and overwritten to lane 1 when `m = 1` runs. Covers both same-type
+    /// (`.f32`/`.f32`) and mixed-type (`.f32`/`.i32`) out-of-order pairs.
+    #[test]
+    fn vectorize_out_of_order_loads_preserves_lane_zero() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let eight = s.m.i32(8);
+        let twelve = s.m.i32(12);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+
+        // Case 1: same-type out-of-order (`.f32` at +4 first, then `.f32` at +0).
+        let h1 = s.root_srv_handle(1);
+        let hi1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h1, four, u, m1, al4]);
+        let v_hi1 = s.m.extract(b, hi1, 0);
+        let lo1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h1, zero, u, m1, al4]);
+        let v_lo1 = s.m.extract(b, lo1, 0);
+        // Store +0 to UAV[0] and +4 to UAV[4] so each lane's destination is distinct.
+        let b_lo1 = s.m.cast(b, Cast::Bitcast, v_lo1, s.t.i32);
+        let b_hi1 = s.m.cast(b, Cast::Bitcast, v_hi1, s.t.i32);
+        let keep_f1 = s.m.bin(b, Bin::Add, v_lo1, v_hi1);
+        let keep_b1 = s.m.cast(b, Cast::Bitcast, keep_f1, s.t.i32);
+
+        // Case 2: mixed-type out-of-order (`.f32` at +4 first, then `.i32` at +0).
+        let h2 = s.root_srv_handle(2);
+        let hi2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, four, u, m1, al4]);
+        let v_hi2 = s.m.extract(b, hi2, 0);
+        let lo2 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h2, zero, u, m1, al4]);
+        let v_lo2 = s.m.extract(b, lo2, 0);
+        let b_hi2 = s.m.cast(b, Cast::Bitcast, v_hi2, s.t.i32);
+        let keep_f2 = s.m.bin(b, Bin::Add, v_hi2, v_hi2);
+        let keep_b2 = s.m.cast(b, Cast::Bitcast, keep_f2, s.t.i32);
+
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, b_lo1, u, u, u, m1, al4]);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, four, u, b_hi1, u, u, u, m1, al4]);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, eight, u, v_lo2, u, u, u, m1, al4]);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, twelve, u, b_hi2, u, u, u, m1, al4]);
+        let sixteen = s.m.i32(16);
+        let extra = s.m.bin(b, Bin::Add, keep_b1, keep_b2);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, sixteen, u, extra, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        // Verify each store reads the exact expected lane (0 for +0, 1 for +4).
+        let lane_of_val = |mut v: V| -> Option<u32> {
+            for _ in 0..4 {
+                let V::Inst(id) = v else { return None };
+                match s.m.insts[id as usize].op {
+                    Op::Extract(_, lane) => return Some(lane),
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let mut stored_lanes = Vec::new();
+        for id in count_calls(&s.m, "dx.op.rawBufferStore.i32") {
+            if let Op::Call(_, args) = &s.m.insts[id as usize].op
+                && let Some((_, off)) = s.m.int_k(args[2])
+                && off <= 12
+            {
+                stored_lanes.push((off, lane_of_val(args[4])));
+            }
+        }
+        stored_lanes.sort_by_key(|&(off, _)| off);
+        assert_eq!(
+            stored_lanes,
+            vec![(0, Some(0)), (4, Some(1)), (8, Some(0)), (12, Some(1))],
+            "out-of-order vector loads must keep offset +0 on lane 0 and offset +4 on lane 1"
+        );
+
+        #[cfg(windows)]
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut val) = Validator::load(Some(&path))
+            && let Err(err) = val.validate(&mut s.finish())
+        {
+            panic!("dxil.dll rejected out-of-order vector load: {err}");
+        }
+    }
+
+    /// Regression for Cycle 15 `OPT_V3_DEDUP_HEAP_HANDLES` (`0x40`): a dynamic
+    /// `nonUniformIndex = false` `createHandleFromHeap` in sibling branches
+    /// must NEVER be speculatively hoisted to the common dominator (widening
+    /// the active lane mask breaks SM 6.6 wave-uniformity). Explicit
+    /// `nonUniformIndex = true` handles remain safe to hoist.
+    #[test]
+    fn heap_handles_never_speculatively_hoist_dynamic_uniform_handle() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let build = |nonuniform: bool| -> Shader {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let low_bit = s.m.bin(b, Bin::And, tid, one);
+            let cond = s.m.cmp(b, pred::NE, low_bit, zero);
+            let (bt, be, bj) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+            s.m.terminate(b, Term::CondBr(cond, bt, be));
+            let u = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let al4 = s.m.i32(4);
+            let mut vals = [zero; 2];
+            for (i, blk) in [bt, be].into_iter().enumerate() {
+                let h = s.heap_handle(blk, tid, false, nonuniform, (11, 0));
+                let ld = s.op(blk, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, u, m1, al4]);
+                let f = s.m.extract(blk, ld, 0);
+                vals[i] = s.m.cast(blk, Cast::Bitcast, f, s.t.i32);
+                s.m.terminate(blk, Term::Br(bj));
+            }
+            let p = s.m.phi(bj, s.t.i32);
+            s.m.set_phi(p, vec![(vals[0], bt), (vals[1], be)]);
+            let uav = s.root_uav_handle(0);
+            let void = s.t.void;
+            s.op(bj, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, p, u, u, u, m1, al4]);
+            s.m.terminate(bj, Term::Ret);
+            s
+        };
+
+        let mut uniform_dyn = build(false);
+        assert_eq!(
+            handle_counts(&mut uniform_dyn),
+            (2, 2),
+            "dynamic nonUniformIndex=false handles must stay inside their branches"
+        );
+        let mut nonuniform_dyn = build(true);
+        assert_eq!(
+            handle_counts(&mut nonuniform_dyn),
+            (1, 1),
+            "explicit nonUniformIndex=true handles may still hoist to LCA"
+        );
     }
 }
