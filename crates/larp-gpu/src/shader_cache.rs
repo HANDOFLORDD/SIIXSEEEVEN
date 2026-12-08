@@ -97,13 +97,14 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
             larp_shader::emit::fast_legacy_mul(),
         );
         // And the clean-up's structural passes that each have their own
-        // opt-out (`LARP_SHADER_ELIDE_SELECTS`, `LARP_SHADER_SPLIT_I64_CMP`):
-        // they change every translation, so a run that turned one off must
-        // never be served the other run's programs.
+        // opt-out (`LARP_SHADER_ELIDE_SELECTS`, `LARP_SHADER_SPLIT_I64_CMP`,
+        // `LARP_SHADER_GUESS_WIDEN`): they change every translation, so a run
+        // that turned one off must never be served the other run's programs.
         hash_structural_passes(
             &mut hash,
             larp_shader::emit::elide_selects(),
             larp_shader::emit::split_i64_cmp(),
+            larp_shader::emit::guess_widen(),
         );
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
@@ -139,13 +140,19 @@ fn hash_opt_v2(hash: &mut blake3::Hasher, on: bool, mask: u32, legacy_mul: bool)
     }
 }
 
-/// [`build_hash`]'s section for the clean-up's opt-out structural passes
-/// (`LARP_SHADER_ELIDE_SELECTS`, `LARP_SHADER_SPLIT_I64_CMP`): the run's
-/// resolved answers, so a run with one off is served neither its own nor the
-/// default run's translations.
-fn hash_structural_passes(hash: &mut blake3::Hasher, elide_selects: bool, split_i64_cmp: bool) {
+/// [`build_hash`]'s section for the structural passes with opt-out switches
+/// (`LARP_SHADER_ELIDE_SELECTS`, `LARP_SHADER_SPLIT_I64_CMP`,
+/// `LARP_SHADER_GUESS_WIDEN`): the run's resolved answers, one bit each, so a
+/// run with one off is served neither its own nor the default run's
+/// translations.
+fn hash_structural_passes(
+    hash: &mut blake3::Hasher,
+    elide_selects: bool,
+    split_i64_cmp: bool,
+    guess_widen: bool,
+) {
     hash.update(b"structural-passes");
-    hash.update(&[u8::from(elide_selects) | u8::from(split_i64_cmp) << 1]);
+    hash.update(&[u8::from(elide_selects) | u8::from(split_i64_cmp) << 1 | u8::from(guess_widen) << 2]);
 }
 
 /// The translation of a console shader container, from the cache when
@@ -560,32 +567,36 @@ mod fast_shader_tests {
         assert!(!larp_shader::emit::opt_v2(), "the default is off");
     }
 
-    /// Each opt-out clean-up pass has its own section of the key, so a run
+    /// Each opt-out structural pass has its own section of the key, so a run
     /// that turned one off (`LARP_SHADER_ELIDE_SELECTS=0`,
-    /// `LARP_SHADER_SPLIT_I64_CMP=0`) never shares another run's programs.
+    /// `LARP_SHADER_SPLIT_I64_CMP=0`, `LARP_SHADER_GUESS_WIDEN=0`) never
+    /// shares another run's programs.
     #[test]
     fn each_structural_pass_switch_has_its_own_cache() {
-        let mut on = blake3::Hasher::new();
-        hash_structural_passes(&mut on, true, true);
-        let both_on = on.finalize();
+        let key = |elide: bool, split: bool, guess: bool| {
+            let mut h = blake3::Hasher::new();
+            hash_structural_passes(&mut h, elide, split, guess);
+            h.finalize()
+        };
+        let both_on = key(true, true, true);
+        let no_elide = key(false, true, true);
+        let no_split = key(true, false, true);
+        let no_guess = key(true, true, false);
+        let neither = key(false, false, false);
 
-        let mut no_elide = blake3::Hasher::new();
-        hash_structural_passes(&mut no_elide, false, true);
-        let no_elide = no_elide.finalize();
-
-        let mut no_split = blake3::Hasher::new();
-        hash_structural_passes(&mut no_split, true, false);
-        let no_split = no_split.finalize();
-
-        let mut neither = blake3::Hasher::new();
-        hash_structural_passes(&mut neither, false, false);
-        let neither = neither.finalize();
-
-        assert_ne!(both_on, no_elide);
-        assert_ne!(both_on, no_split);
-        assert_ne!(both_on, neither);
+        for (name, other) in [
+            ("elide", no_elide),
+            ("split", no_split),
+            ("guess", no_guess),
+            ("neither", neither),
+        ] {
+            assert_ne!(both_on, other, "{name} must have its own cache");
+        }
         assert_ne!(no_elide, no_split, "each switch is its own bit");
+        assert_ne!(no_elide, no_guess);
+        assert_ne!(no_split, no_guess);
         assert_ne!(no_elide, neither);
         assert_ne!(no_split, neither);
+        assert_ne!(no_guess, neither);
     }
 }

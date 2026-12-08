@@ -1151,6 +1151,22 @@ mod gpu {
     const fn s_cbranch_execz(skip: u32) -> u32 {
         0xBF80_0000 | 8 << 16 | skip
     }
+    /// SOPP `s_cbranch_vccz` `skip` dwords ahead of the next instruction.
+    const fn s_cbranch_vccz(skip: u32) -> u32 {
+        0xBF80_0000 | 6 << 16 | skip
+    }
+    /// SOPP `s_cbranch_scc1` `skip` dwords ahead of the next instruction.
+    const fn s_cbranch_scc1(skip: u32) -> u32 {
+        0xBF80_0000 | 5 << 16 | skip
+    }
+    /// SOPP `s_cbranch_scc0` `skip` dwords ahead of the next instruction.
+    const fn s_cbranch_scc0(skip: u32) -> u32 {
+        0xBF80_0000 | 4 << 16 | skip
+    }
+    /// SOPC `s_cmp_eq_u32 s<s>, 0`.
+    const fn s_cmp_eq_0(s: u32) -> u32 {
+        0xBF00_0000 | 6 << 16 | 128 << 8 | s
+    }
 
     /// SOPP `s_barrier`.
     const S_BARRIER: u32 = 0xBF8A_0000;
@@ -1400,6 +1416,118 @@ mod gpu {
             assert_eq!(widened, 0, "{threads} threads: {handles:?}");
             assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
         }
+    }
+
+    /// The program of `body` ([`handles_of`]'s, a wave32 one in a group of 32 threads) with the
+    /// widening's guess of the inner branches and without: its DXIL, the branches widened and
+    /// the widening's rounds.
+    fn with_and_without_guess(body: &[u32]) -> [(Vec<u8>, usize, usize); 2] {
+        use super::super::{NO_GUESS, WIDEN_ROUNDS, WIDENED};
+        [false, true].map(|no_guess| {
+            let guess = NO_GUESS.replace(no_guess);
+            let host = lower::TEST_HOST_WAVE32.replace(Some(false));
+            WIDENED.set(0);
+            WIDEN_ROUNDS.set(0);
+            let dxil = build_cs_with(body, false, [32, 1, 1], false, true).dxil;
+            lower::TEST_HOST_WAVE32.set(host);
+            NO_GUESS.set(guess);
+            (dxil, WIDENED.get(), WIDEN_ROUNDS.get())
+        })
+    }
+
+    /// Three skips nested around a descriptor loaded again, each on a lane mask that only the
+    /// skip around it decides for a lane: a `vccz` skip on a per-lane compare; inside it an
+    /// `execz` skip on EXEC joined from a scalar branch that set it to that compare or left it
+    /// (every lane past the first skip has its bit set either way, until the wave takes that
+    /// skip together); inside that one more, on EXEC joined from one set to every lane or left.
+    fn three_rings() -> Vec<u32> {
+        let mut body = vec![
+            v_cmp_eq_v0(0),
+            s_cbranch_vccz(10),
+            s_cmp_eq_0(0),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, VCC_LO as u8),
+            s_cbranch_execz(6),
+            s_cmp_eq_0(1),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, 193), // -1: every lane
+            s_cbranch_execz(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body
+    }
+
+    /// [`three_rings`]: each round of the widening finds the next skip per-lane only once the
+    /// one around it is wide, so it takes a round per skip; its guess of the inner skips
+    /// (`inner_lane_branches`) saves one, and the translation is the same.
+    #[test]
+    fn widening_guesses_the_inner_skips_and_saves_a_round() {
+        let [guess, none] = with_and_without_guess(&three_rings());
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (3, 3), "the three skips wide");
+        assert_eq!((guess.2, none.2), (2, 3), "rounds");
+    }
+
+    /// [`three_rings`] with a fourth skip inside the third, on the SCC of a mask operation
+    /// (`s_and_b32` of EXEC): the guess takes branches on EXEC or VCC only, so the round it
+    /// makes, the third skip wide and not the fourth, stays stuck.
+    fn three_rings_and_an_scc_skip() -> Vec<u32> {
+        let mut body = vec![
+            v_cmp_eq_v0(0),
+            s_cbranch_vccz(12),
+            s_cmp_eq_0(0),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, VCC_LO as u8),
+            s_cbranch_execz(8),
+            s_cmp_eq_0(1),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, 193), // -1: every lane
+            s_cbranch_execz(4),
+            // s_and_b32 s30, exec_lo, -1 (SCC: some lane's bit set)
+            0x8000_0000 | 0x0E << 23 | 30 << 16 | 193 << 8 | EXEC_LO,
+            s_cbranch_scc0(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body
+    }
+
+    /// [`three_rings_and_an_scc_skip`]: the guess is dropped, its round made again without
+    /// it, and the widening goes on as it would have: a round more, the same translation.
+    #[test]
+    fn widening_drops_a_guess_whose_round_stays_stuck() {
+        let [guess, none] = with_and_without_guess(&three_rings_and_an_scc_skip());
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (4, 4), "the four skips wide");
+        assert_eq!((guess.2, none.2), (5, 4), "rounds");
+    }
+
+    /// [`three_rings`] with the passes of the round that tries the guess refusing it (as a
+    /// structure pass would a guessed branch whose lane conditions grow too large): the guess
+    /// is dropped, that round made again without it, and the widening goes on as it would
+    /// have: a round more, the same translation.
+    #[test]
+    fn widening_drops_a_guess_whose_round_the_passes_refuse() {
+        use super::super::REFUSE_TRIAL;
+        let refuse = REFUSE_TRIAL.replace(true);
+        let [guess, none] = with_and_without_guess(&three_rings());
+        REFUSE_TRIAL.set(refuse);
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (3, 3), "the three skips wide");
+        assert_eq!((guess.2, none.2), (4, 3), "rounds");
+    }
+
+    /// [`three_rings`] with `LARP_SHADER_GUESS_WIDEN` off: the guess is never
+    /// made, so the widening takes the rounds it took before the guess, and
+    /// the translation is the same one.
+    #[test]
+    fn widening_guesses_only_while_the_switch_allows() {
+        use super::super::TEST_GUESS_WIDEN;
+        let off = TEST_GUESS_WIDEN.replace(Some(false));
+        let [with, none] = with_and_without_guess(&three_rings());
+        TEST_GUESS_WIDEN.set(off);
+        assert!(with.0 == none.0, "the same translation, guessed or not");
+        assert_eq!((with.1, none.1), (3, 3), "the three skips wide");
+        assert_eq!(with.2, none.2, "the switch leaves the rounds of a run without the guess");
     }
 
     /// [`per_lane_skip`] where the skip is not taken wave-wide (the form after the retry
