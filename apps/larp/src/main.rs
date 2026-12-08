@@ -19,6 +19,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod shader_stats;
 mod subrender;
 mod translate;
 mod ziplogs;
@@ -122,6 +123,10 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Print what the shaders `LARP_SHADER_SAVE_HASHES` dumped carry: stage,
+    /// console wave, VGPRs, SGPRs, f16/LDS/buffer/image op counts, and the
+    /// translated DXIL's size and `dx.op` names, as markdown.
+    ShaderStats { paths: Vec<PathBuf> },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -245,6 +250,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::ShaderStats { paths } => shader_stats::run(paths),
         Command::Translate {
             paths,
             validate,

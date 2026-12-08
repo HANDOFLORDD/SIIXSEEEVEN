@@ -163,10 +163,11 @@ impl Shader {
                     without = true;
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                // translated (`.dxil`), by the hash crash reports name it with. With
+                // `LARP_SHADER_SAVE_HASHES=<hashes>`, only those (in `LARP_SHADER_SAVE`, else
+                // `logs/top-shaders`), so a run dumps the ten programs of an X-Ray and not 94,000.
+                if let Some(dir) = save_dir(&self.hash) {
+                    let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -317,6 +318,62 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
+/// The folder the shader `hash` is saved in (`LARP_SHADER_SAVE`,
+/// `LARP_SHADER_SAVE_HASHES`), `None` when it is not saved. Read once.
+///
+/// `LARP_SHADER_SAVE=<folder>` saves every shader there. With
+/// `LARP_SHADER_SAVE_HASHES=<hashes>` set, only the 16-hex-digit hashes it
+/// names are saved (comma separated, case and blanks ignored, as
+/// `LARP_VRS_SHADERS` reads them), in `LARP_SHADER_SAVE` or in
+/// `logs/top-shaders` when that is unset: a run then dumps the ten programs
+/// of an X-Ray instead of every program the title creates.
+fn save_dir(hash: &str) -> Option<&'static std::path::Path> {
+    struct Config {
+        /// The folder every shader goes in, when no hashes are named.
+        all: Option<std::path::PathBuf>,
+        /// The hashes `LARP_SHADER_SAVE_HASHES` names, and their folder.
+        named: Option<(std::collections::HashSet<String>, std::path::PathBuf)>,
+    }
+
+    static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
+    let Some(config) = CONFIG.get_or_init(|| {
+        let all = std::env::var_os("LARP_SHADER_SAVE").map(std::path::PathBuf::from);
+        let named = named_hashes(std::env::var("LARP_SHADER_SAVE_HASHES").ok().as_deref()).map(|hashes| {
+            let dir = all.clone().unwrap_or_else(|| std::path::PathBuf::from("logs/top-shaders"));
+            (hashes, dir)
+        });
+        (all.is_some() || named.is_some()).then_some(Config { all, named })
+    }) else {
+        return None;
+    };
+    if let Some((hashes, dir)) = &config.named {
+        return hashes.contains(hash).then_some(dir.as_path());
+    }
+    config.all.as_deref()
+}
+
+/// The 16-hex-digit hashes `LARP_SHADER_SAVE_HASHES` names, lowercase: `None`
+/// for unset, empty or an off word, and a warning for each entry skipped.
+fn named_hashes(value: Option<&str>) -> Option<std::collections::HashSet<String>> {
+    let value = value?.trim();
+    if value.is_empty() || ["0", "off", "false", "no"].iter().any(|off| value.eq_ignore_ascii_case(off)) {
+        return None;
+    }
+    let hashes: std::collections::HashSet<String> = value
+        .split(',')
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let ok = entry.len() == 16 && entry.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ok {
+                tracing::warn!(entry = %entry, "LARP_SHADER_SAVE_HASHES: not a 16-hex-digit shader hash; skipped");
+            }
+            ok
+        })
+        .collect();
+    (!hashes.is_empty()).then_some(hashes)
+}
+
 fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
@@ -1118,5 +1175,28 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::named_hashes;
+
+    #[test]
+    fn shader_save_hashes_read_like_the_vrs_list() {
+        for off in [None, Some(""), Some("   "), Some("0"), Some("off"), Some(" FALSE "), Some("no")] {
+            assert_eq!(named_hashes(off), None, "{off:?}");
+        }
+        let named = named_hashes(Some(" 19ACD330DACC8F32 , 3b8e20bfbc47af72 ")).expect("two names");
+        assert_eq!(named.len(), 2);
+        assert!(named.contains("19acd330dacc8f32"));
+        assert!(named.contains("3b8e20bfbc47af72"));
+
+        // Entries that are not a hash are skipped, and one good one keeps the run saving.
+        let one = named_hashes(Some("19acd330dacc8f32,19acd3,nothex330dacc8f3g,,")).expect("one name");
+        assert_eq!(one.len(), 1);
+        assert!(one.contains("19acd330dacc8f32"));
+        assert_eq!(named_hashes(Some("19acd330dacc8f3")), None, "15 digits");
+        assert_eq!(named_hashes(Some("19acd330dacc8f321")), None, "17 digits");
     }
 }
