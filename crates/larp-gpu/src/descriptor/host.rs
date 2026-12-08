@@ -1187,6 +1187,18 @@ impl HostHeap {
         self.shifts.as_ref().map(|s| &*s.2.held)
     }
 
+    /// Monotonic counter incremented only when any slot's 2-bit raw-view
+    /// alignment shift (`shift & 0xC`) changes in [`write_shift`].
+    /// `0` when no shifts table exists or no non-zero alignment shift has ever
+    /// been stored.
+    ///
+    /// Read (acquire) before a list's scratch words are written and kept with
+    /// the standing list: a later read that differs means the list's packed
+    /// words may be stale even if no word changed.
+    pub(crate) fn shifts_gen(&self) -> u64 {
+        self.shifts.as_ref().map_or(0, |s| s.2.generation.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Host slot `index` now holds a view that begins `shift` bytes before
     /// the console's view it was made from (0: any view but a raw buffer
     /// view made so; see the field). Written with the slot's descriptor,
@@ -2404,6 +2416,11 @@ pub(crate) struct Shifts {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// Counts the slots whose 2-bit alignment shift (`shift & 0xC`) has
+    /// changed ([`write_shift`]): `0` until one first does, so a build can
+    /// tell in one load whether any packed table word can differ from a
+    /// verbatim copy ([`HostHeap::shifts_gen`]).
+    generation: std::sync::atomic::AtomicU64,
 }
 // SAFETY: the mapping stands for the run; a slot's dword has one writer at a
 // time ([`write_shift`]).
@@ -2420,7 +2437,7 @@ impl Shifts {
     /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { card, held, generation: std::sync::atomic::AtomicU64::new(0) }
     }
 }
 
@@ -2433,14 +2450,24 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
+    let prev = u32::from(held.load(Relaxed));
     // (A shift past a byte never equals what is held, and is stored.)
-    let same = u32::from(held.load(Relaxed)) == shift;
+    let same = prev == shift;
     #[cfg(feature = "diagnostics")]
     SHIFTS_SET[usize::from(same)].fetch_add(1, Relaxed);
     if same {
         return;
     }
     held.store(shift as u8, Relaxed);
+    // A change of the packed 2-bit alignment shift (`& 0xC`, ignoring the
+    // structure flag in `0x80`) can change the words of every list that
+    // names the slot, even when no word changed: count it so a standing list
+    // sees it in one load ([`HostHeap::shifts_gen`]). The release pairs with
+    // the acquire there, so a snapshot taken before a list's words are
+    // written orders against any shift written after it.
+    if prev & 0xC != shift & 0xC {
+        shifts.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -5238,5 +5265,37 @@ mod tests {
         // Fast path is re-engaged now that dynamic_kept is back to 0.
         let old = release_dynamic_slots(&next, &kept, &dynamic_kept, 2, 4, 2, 2, |g| count = g);
         assert_eq!((count, old), (2, vec![]));
+    }
+
+    /// Only a move of a slot's 2-bit alignment shift (`& 0xC`) counts a
+    /// generation ([`HostHeap::shifts_gen`]): an identical shift, and a store
+    /// that changes only the structure flag (`0x80`), do not.
+    #[test]
+    fn a_moved_alignment_shift_counts_a_generation() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let card = vec![0u32; 8];
+        let shifts = Shifts::new(card.as_ptr().cast_mut());
+        let generation = || shifts.generation.load(Relaxed);
+        let write = |index, shift| write_shift(Some(&shifts), index, shift);
+        let structure = larp_shader::emit::SHIFT_STRUCTURE;
+
+        assert_eq!(generation(), 0, "no alignment shift stored yet");
+        write(1, 4);
+        assert_eq!((generation(), card[1]), (1, 4), "0 -> 4");
+        write(1, 4);
+        assert_eq!(generation(), 1, "4 -> 4 stores nothing and counts nothing");
+        write(1, 8);
+        assert_eq!((generation(), card[1]), (2, 8), "4 -> 8");
+        write(1, 0);
+        assert_eq!((generation(), card[1]), (3, 0), "8 -> 0");
+        write(2, structure);
+        assert_eq!((generation(), card[2]), (3, structure), "0 -> 0x80 moves no alignment bits");
+        write(2, structure);
+        assert_eq!(generation(), 3, "0x80 -> 0x80");
+        write(2, structure | 4);
+        assert_eq!((generation(), card[2]), (4, structure | 4), "0x80 -> 0x84 moves the alignment bits");
+        // A slot past the table is ignored, as before.
+        write(u32::MAX, 4);
+        assert_eq!(generation(), 4);
     }
 }

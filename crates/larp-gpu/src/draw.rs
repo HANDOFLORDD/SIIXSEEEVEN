@@ -778,12 +778,16 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`write_table_words`]: the packed words of a table longer than
+    /// [`PACK_STACK_WORDS`], so a long table is packed in cached memory before
+    /// one burst of stores into write-combined scratch.
+    pack: Vec<u32>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, pack } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -792,6 +796,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        pack.reuse();
     }
 }
 
@@ -974,6 +979,12 @@ struct Built {
     /// unpacked words (`!plan.packed_shifts`) fall back to `Source::Own` when
     /// this is set.
     has_shift: bool,
+    /// The view heap's shift generation
+    /// ([`crate::descriptor::host::HostHeap::shifts_gen`]) read before these
+    /// words were written to scratch. A rebuild that finds it moved writes the
+    /// words again even though none of them changed: a slot's packed alignment
+    /// shift moved under an unchanged word.
+    shifts_gen: u64,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1060,6 +1071,7 @@ impl Built {
         self.prior = false;
         self.owed = 0;
         self.has_shift = false;
+        self.shifts_gen = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -5362,7 +5374,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset, _) = self.put(list, heap_key, host, words, plan.packed_shifts)?;
+            let (chunk, offset, _, _) = self.put(list, heap_key, host, words, plan.packed_shifts)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5376,14 +5388,25 @@ impl State {
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        // The packing scratch, out of the state for the copies below (the
+        // words they copy may borrow the state): put back when the copies
+        // are done, or before a dropped bind returns.
+        let mut pack_scratch = std::mem::take(&mut self.scratch.pack);
         for _ in 0..3 {
             let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
             if away == 0 {
                 break;
             }
-            let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
+            let Some((chunk, offset, to)) = self.place(list, heap_key, host, away) else {
+                self.scratch.pack = pack_scratch;
+                return None;
+            };
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
+                // Read before the words are written: a shift stored after this
+                // advances the heap's generation past the one kept with the
+                // list, so its next rebuild writes the words again.
+                let shifts_gen = host.shifts_gen();
                 let copied_shift = {
                     let (from, pack): (&[u32], bool) = match p.source {
                         Source::Table(table) => (&self.built_ref(compute, table).words, true),
@@ -5392,18 +5415,20 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { write_table_words(to.add(at), from, host.shifts_held(), pack) }
+                    unsafe { write_table_words(to.add(at), from, host.shifts_held(), shifts_gen, pack, &mut pack_scratch) }
                 };
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
-                    (built.chunk, built.offset, built.has_shift) = (p.chunk, p.offset, copied_shift);
+                    (built.chunk, built.offset, built.has_shift, built.shifts_gen) =
+                        (p.chunk, p.offset, copied_shift, shifts_gen);
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += p.len;
             }
             target = chunk;
         }
+        self.scratch.pack = pack_scratch;
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
@@ -5581,9 +5606,12 @@ impl State {
                 built.entries[i] = walked(e, &entry);
             }
             built.owe();
-            let reput = should_reput_table(changed, built.has_shift, host.shifts_held(), &built.words);
+            let shifts_gen = host.shifts_gen();
+            let reput = should_reput_table(changed, built.shifts_gen, shifts_gen);
             if reput {
-                (built.chunk, built.offset, built.has_shift) = self.put(list, heap_key, host, &built.words, true)?;
+                let (chunk, offset, has_shift, generation) = self.put(list, heap_key, host, &built.words, true)?;
+                (built.chunk, built.offset, built.has_shift, built.shifts_gen) =
+                    (chunk, offset, has_shift, generation);
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -5629,12 +5657,12 @@ impl State {
                 *e = walked(*e, &entry);
             }
             built.owe();
-            if should_reput_table(changed, built.has_shift, host.shifts_held(), &built.words) {
-                let Some(place) = self.put(list, heap_key, host, &built.words, true) else {
+            if should_reput_table(changed, built.shifts_gen, host.shifts_gen()) {
+                let Some((chunk, offset, has_shift, shifts_gen)) = self.put(list, heap_key, host, &built.words, true) else {
                     built.made = false;
                     return None;
                 };
-                (built.chunk, built.offset, built.has_shift) = place;
+                (built.chunk, built.offset, built.has_shift, built.shifts_gen) = (chunk, offset, has_shift, shifts_gen);
             }
             built.counts = now;
             return Some(());
@@ -5869,8 +5897,9 @@ impl State {
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk, byte offset, and whether any packed word carried a
-    /// non-zero raw-view alignment shift.
+    /// their chunk, byte offset, whether any packed word carried a
+    /// non-zero raw-view alignment shift, and the heap's shift generation
+    /// read before the write ([`HostHeap::shifts_gen`]).
     fn put(
         &mut self,
         list: &HostList,
@@ -5878,12 +5907,17 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
         pack_shifts: bool,
-    ) -> Option<(usize, u64, bool)> {
+    ) -> Option<(usize, u64, bool, u64)> {
+        // Read before the words are written (acquire): a shift stored after
+        // this advances the heap's generation past the one kept with the
+        // list, so the list's next rebuild writes the words again.
+        let shifts_gen = host.shifts_gen();
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        let has_shift = unsafe { write_table_words(to, words, host.shifts_held(), pack_shifts) };
-        Some((chunk, offset, has_shift))
+        let has_shift =
+            unsafe { write_table_words(to, words, host.shifts_held(), shifts_gen, pack_shifts, &mut self.scratch.pack) };
+        Some((chunk, offset, has_shift, shifts_gen))
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
@@ -7594,10 +7628,20 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 /// Writes descriptor-table `words` into upload scratch memory at `to`.
-/// When `pack_shifts` is true and `shifts` is present, packs bits 2..=3 of
-/// each slot's raw-view alignment shift (0, 4, 8 or 12 bytes) into bits
-/// 29..=30 of non-`BYTES_IN_HEAP` words (`SLOT_TABLES` layout). Returns
-/// whether any written word received a non-zero packed shift.
+/// When `pack_shifts` is true, the heap's shift generation is non-zero and
+/// `shifts` is present, packs bits 2..=3 of each slot's raw-view alignment
+/// shift (0, 4, 8 or 12 bytes) into bits 29..=30 of non-`BYTES_IN_HEAP`
+/// words (`SLOT_TABLES` layout). Returns whether any written word received a
+/// non-zero packed shift.
+///
+/// The packed words are formed in cached memory (`stack` for short tables,
+/// `scratch` for long ones) and copied into `to` in one run: `to` is
+/// write-combined upload memory, and interleaving the shift-table loads with
+/// scalar stores there breaks the write-combining buffer's runs.
+///
+/// `shifts_gen` is the heap's [`HostHeap::shifts_gen`], read before this
+/// call: while it is zero no slot has ever held a non-zero alignment shift,
+/// so the words are copied verbatim.
 ///
 /// # Safety
 /// `to` must point to writable memory for at least `words.len()` `u32`s,
@@ -7606,53 +7650,62 @@ unsafe fn write_table_words(
     to: *mut u32,
     words: &[u32],
     shifts: Option<&[std::sync::atomic::AtomicU8]>,
+    shifts_gen: u64,
     pack_shifts: bool,
+    scratch: &mut Vec<u32>,
 ) -> bool {
-    if !pack_shifts {
-        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+    // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
+    let copy_verbatim = || unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+    if !pack_shifts || shifts_gen == 0 {
+        copy_verbatim();
         return false;
     }
     let Some(shifts) = shifts else {
-        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        copy_verbatim();
         return false;
     };
+    let pack = |w: u32| -> u32 {
+        if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
+            return w;
+        }
+        debug_assert!(
+            w <= larp_shader::emit::TABLE_SLOT_MASK,
+            "table slot {w:#x} exceeds TABLE_SLOT_MASK ({:#x})",
+            larp_shader::emit::TABLE_SLOT_MASK,
+        );
+        let shift = shifts
+            .get(w as usize)
+            .map_or(0u32, |s| u32::from(s.load(Ordering::Relaxed)) & 0xC);
+        w | (shift << 27)
+    };
     let mut any_shift = false;
-    for (i, &w) in words.iter().enumerate() {
-        let packed = if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
-            w
-        } else {
-            debug_assert!(
-                w <= larp_shader::emit::TABLE_SLOT_MASK,
-                "table slot {w:#x} exceeds TABLE_SLOT_MASK ({:#x})",
-                larp_shader::emit::TABLE_SLOT_MASK,
-            );
-            let shift = shifts
-                .get(w as usize)
-                .map_or(0u32, |s| u32::from(s.load(Ordering::Relaxed)) & 0xC);
-            any_shift |= shift != 0;
-            w | (shift << 27)
-        };
-        // SAFETY: `i < words.len()`, within caller-guaranteed room at `to`.
-        unsafe { to.add(i).write(packed) };
+    if words.len() <= PACK_STACK_WORDS {
+        let mut stack = [0u32; PACK_STACK_WORDS];
+        let out = &mut stack[..words.len()];
+        for (dst, &w) in out.iter_mut().zip(words) {
+            let packed = pack(w);
+            any_shift |= packed != w;
+            *dst = packed;
+        }
+        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), to, words.len()) };
+    } else {
+        scratch.clear();
+        scratch.reserve(words.len());
+        for &w in words {
+            let packed = pack(w);
+            any_shift |= packed != w;
+            scratch.push(packed);
+        }
+        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), to, words.len()) };
     }
     any_shift
 }
 
-/// Whether any non-`BYTES_IN_HEAP` slot in `words` currently has a non-zero
-/// raw-view alignment shift in `shifts`.
-fn words_have_shift(shifts: Option<&[std::sync::atomic::AtomicU8]>, words: &[u32]) -> bool {
-    let Some(shifts) = shifts else {
-        return false;
-    };
-    words.iter().any(|&w| {
-        w & larp_shader::emit::BYTES_IN_HEAP == 0
-            && shifts
-                .get(w as usize)
-                .is_some_and(|s| s.load(Ordering::Relaxed) & 0xC != 0)
-    })
-}
+/// Longest table packed on the stack ([`write_table_words`]); longer ones
+/// pack into the state's scratch vector.
+const PACK_STACK_WORDS: usize = 256;
 
 /// Whether a standing table list whose scratch copy has `has_shift` can be
 /// reused directly (`Source::Table`) by a stage with `packed_shifts`.
@@ -7664,19 +7717,15 @@ fn can_reuse_table_list(packed_shifts: bool, has_shift: bool) -> bool {
     packed_shifts || !has_shift
 }
 
-/// Whether a standing table list's scratch copy must be rewritten on rebuild
-/// or retake: true when any slot word changed, when the previous scratch copy
-/// held packed shifts (`had_shift`), or when any current slot now has a
-/// non-zero raw-view alignment shift (catching `0 -> s`, `s1 -> s2`, and
-/// `s -> 0` transitions on an unchanged host slot).
+/// Whether a standing table list's scratch copy must be written anew on
+/// rebuild or retake: when any slot word changed, or when the heap's shift
+/// generation moved past the one read before the list's words were written
+/// (`built_shifts_gen != current_shifts_gen`, which catches `0 -> s`,
+/// `s1 -> s2`, and `s -> 0` alignment-shift transitions on an unchanged slot
+/// word in one comparison).
 #[inline]
-fn should_reput_table(
-    changed: bool,
-    had_shift: bool,
-    shifts: Option<&[std::sync::atomic::AtomicU8]>,
-    words: &[u32],
-) -> bool {
-    changed || had_shift || words_have_shift(shifts, words)
+fn should_reput_table(changed: bool, built_shifts_gen: u64, current_shifts_gen: u64) -> bool {
+    changed || built_shifts_gen != current_shifts_gen
 }
 
 #[cfg(test)]
@@ -7696,12 +7745,12 @@ mod tests {
         let in_heap = larp_shader::emit::BYTES_IN_HEAP | 0x1234;
         let words = [0, 1, 2, 3, 4, in_heap, 99];
         let mut out = [0u32; 7];
+        let mut pack = Vec::new();
 
         // Packed mode: slots 1..=3 get shifts 4/8/12 in bits 29..30; structure
         // flag (0x80) masks to 0; BYTES_IN_HEAP and out-of-range slots are untouched.
-        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), true) };
+        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), 1, true, &mut pack) };
         assert!(has_shift);
-        assert!(words_have_shift(Some(&shifts), &words));
         assert_eq!(out[0], 0);
         assert_eq!(out[1], 1 | (4 << 27));
         assert_eq!(out[2], 2 | (8 << 27));
@@ -7717,56 +7766,107 @@ mod tests {
 
         // Unpacked mode (HLSL replacements): words copied verbatim.
         let mut raw = [0u32; 7];
-        let has_raw_shift = unsafe { write_table_words(raw.as_mut_ptr(), &words, Some(&shifts), false) };
+        let has_raw_shift = unsafe { write_table_words(raw.as_mut_ptr(), &words, Some(&shifts), 1, false, &mut pack) };
         assert!(!has_raw_shift);
         assert_eq!(raw, words);
 
         // Zero-shift table reports has_shift == false.
         let plain_words = [0, 4, in_heap];
         let mut plain_out = [0u32; 3];
-        let plain_shift = unsafe { write_table_words(plain_out.as_mut_ptr(), &plain_words, Some(&shifts), true) };
+        let plain_shift = unsafe { write_table_words(plain_out.as_mut_ptr(), &plain_words, Some(&shifts), 1, true, &mut pack) };
         assert!(!plain_shift);
-        assert!(!words_have_shift(Some(&shifts), &plain_words));
         assert_eq!(plain_out, plain_words);
     }
 
+    /// The generation covers every move of a packed alignment shift and
+    /// nothing else: it moves for `0 -> 4`, `4 -> 8`, `8 -> 0`, and not for an
+    /// identical shift or a structure-flag-only change (`0 -> 0x80`).
     #[test]
-    fn stand_reput_detects_shift_transitions_with_unchanged_table_words() {
+    fn should_reput_table_is_a_generation_check() {
+        // No word changed and the generation stands: never reput, whatever
+        // alignment shifts any slot holds.
+        assert!(!should_reput_table(false, 0, 0));
+        assert!(!should_reput_table(false, 7, 7));
+        // A changed word always reputs.
+        assert!(should_reput_table(true, 7, 7));
+        assert!(should_reput_table(true, 0, 0));
+        // A moved generation reputs with no word changed: a shift moved under
+        // an unchanged slot word (`0 -> s`, `s1 -> s2`, `s -> 0`).
+        assert!(should_reput_table(false, 0, 1));
+        assert!(should_reput_table(false, 7, 8));
+        assert!(should_reput_table(false, 8, 9));
+        assert!(should_reput_table(false, 9, 10));
+    }
+
+    /// A table longer than [`PACK_STACK_WORDS`] packs into the state's scratch
+    /// vector exactly as a short one packs on the stack, keeping
+    /// `BYTES_IN_HEAP` and the `TABLE_SLOT_MASK` bits, and the vector is
+    /// reused for the next long table.
+    #[test]
+    fn write_table_words_packs_long_tables_identically_in_scratch() {
         use std::sync::atomic::AtomicU8;
-        let shifts = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
-        let words = [1u32, 2u32];
-        let mut scratch = [0u32; 2];
+        let count = 1024u32;
+        let shifts: Vec<AtomicU8> = (0..count).map(|i| AtomicU8::new(((i % 4) * 4) as u8)).collect();
+        let in_heap = larp_shader::emit::BYTES_IN_HEAP | 0x77;
+        let mut pack = Vec::new();
+        for len in [PACK_STACK_WORDS, PACK_STACK_WORDS + 1, count as usize] {
+            // Slots inside the shift table, four of them naming bytes of the
+            // heap (bits 29..=30 and BYTES_IN_HEAP untouched for those).
+            let words: Vec<u32> = (0..len as u32)
+                .map(|i| if i % 97 == 0 { in_heap | (i % 64) } else { i % count })
+                .collect();
+            let expected: Vec<u32> = words
+                .iter()
+                .map(|&w| {
+                    if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
+                        w
+                    } else {
+                        w | ((u32::from(shifts[w as usize].load(Ordering::Relaxed)) & 0xC) << 27)
+                    }
+                })
+                .collect();
+            let wants_shift = expected.iter().zip(&words).any(|(a, b)| a != b);
+            let mut out = vec![0u32; len];
+            let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), 1, true, &mut pack) };
+            assert_eq!(out, expected, "{len} words");
+            assert_eq!(has_shift, wants_shift, "{len} words");
+            for (&got, &w) in out.iter().zip(&words) {
+                assert_eq!(got & larp_shader::emit::TABLE_SLOT_MASK, w & larp_shader::emit::TABLE_SLOT_MASK);
+                assert_eq!(got & larp_shader::emit::BYTES_IN_HEAP, w & larp_shader::emit::BYTES_IN_HEAP);
+            }
+            // The second long table reuses the vector without a stale word.
+            if len > PACK_STACK_WORDS {
+                let mut again = vec![0u32; len];
+                let has_again = unsafe { write_table_words(again.as_mut_ptr(), &words, Some(&shifts), 1, true, &mut pack) };
+                assert_eq!(again, expected);
+                assert_eq!(has_again, wants_shift);
+                assert_eq!(pack.len(), len);
+            }
+        }
+    }
 
-        // Initial build writes unpacked zeros with had_shift == false.
-        let mut had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
-        assert!(!had_shift);
-        assert_eq!(scratch, [1, 2]);
-        assert!(!should_reput_table(false, had_shift, Some(&shifts), &words));
-
-        // Unchanged slot word, shift transitions 0 -> 4: must trigger reput and pack shift 4.
-        shifts[1].store(4, Ordering::Relaxed);
-        assert!(should_reput_table(false, had_shift, Some(&shifts), &words));
-        had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
-        assert!(had_shift);
-        assert_eq!(scratch, [1 | (4 << 27), 2]);
-
-        // Unchanged slot word, shift transitions 4 -> 8: must trigger reput and update bits 29..=30.
-        shifts[1].store(8, Ordering::Relaxed);
-        assert!(should_reput_table(false, had_shift, Some(&shifts), &words));
-        had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
-        assert!(had_shift);
-        assert_eq!(scratch, [1 | (8 << 27), 2]);
-
-        // Unchanged slot word, shift transitions 8 -> 0: had_shift must force reput to clear bits 29..=30.
-        shifts[1].store(0, Ordering::Relaxed);
-        assert!(!words_have_shift(Some(&shifts), &words));
-        assert!(should_reput_table(false, had_shift, Some(&shifts), &words));
-        had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
-        assert!(!had_shift);
-        assert_eq!(scratch, [1, 2]);
-
-        // Subsequent rebuild with zero shifts and unchanged words carries in place again.
-        assert!(!should_reput_table(false, had_shift, Some(&shifts), &words));
+    /// With no shift ever stored (`shifts_gen == 0`), no packing asked for, or
+    /// no shifts table, the words are copied verbatim whatever the shift table
+    /// holds.
+    #[test]
+    fn write_table_words_fast_paths_copy_verbatim() {
+        use std::sync::atomic::AtomicU8;
+        let shifts = [AtomicU8::new(4), AtomicU8::new(8)];
+        let words = [0u32, 1u32];
+        let mut pack = Vec::new();
+        let mut out = [0u32; 2];
+        // No shift has moved from zero: nothing can be packed.
+        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), 0, true, &mut pack) };
+        assert!(!has_shift);
+        assert_eq!(out, words);
+        // Not packing (HLSL replacement stages).
+        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), 3, false, &mut pack) };
+        assert!(!has_shift);
+        assert_eq!(out, words);
+        // No shifts table.
+        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, None, 3, true, &mut pack) };
+        assert!(!has_shift);
+        assert_eq!(out, words);
     }
 
     #[test]
@@ -7776,14 +7876,15 @@ mod tests {
         let shifted_words = [0u32, 1u32];
         let plain_words = [0u32, 0u32];
         let mut packed = [0u32; 2];
+        let mut pack = Vec::new();
 
         // Translated stage (packed_shifts = true) reuses both unshifted and shifted tables.
-        let plain_has_shift = unsafe { write_table_words(packed.as_mut_ptr(), &plain_words, Some(&shifts), true) };
+        let plain_has_shift = unsafe { write_table_words(packed.as_mut_ptr(), &plain_words, Some(&shifts), 2, true, &mut pack) };
         assert!(!plain_has_shift);
         assert!(can_reuse_table_list(true, plain_has_shift));
         assert!(can_reuse_table_list(false, plain_has_shift));
 
-        let shifted_has_shift = unsafe { write_table_words(packed.as_mut_ptr(), &shifted_words, Some(&shifts), true) };
+        let shifted_has_shift = unsafe { write_table_words(packed.as_mut_ptr(), &shifted_words, Some(&shifts), 2, true, &mut pack) };
         assert!(shifted_has_shift);
         assert_eq!(packed, [0, 1 | (12 << 27)]);
         assert!(can_reuse_table_list(true, shifted_has_shift));
@@ -7792,7 +7893,7 @@ mod tests {
         assert!(!can_reuse_table_list(false, shifted_has_shift));
 
         let mut own = [0u32; 2];
-        let own_has_shift = unsafe { write_table_words(own.as_mut_ptr(), &shifted_words, Some(&shifts), false) };
+        let own_has_shift = unsafe { write_table_words(own.as_mut_ptr(), &shifted_words, Some(&shifts), 2, false, &mut pack) };
         assert!(!own_has_shift);
         assert_eq!(own, shifted_words);
     }
