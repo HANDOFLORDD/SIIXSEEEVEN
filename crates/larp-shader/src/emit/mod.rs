@@ -200,7 +200,7 @@ pub fn shader_opt() -> u32 {
 thread_local! {
     pub(crate) static TEST_OPT_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_V3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_ELIDE_SELECTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_SPLIT_I64_CMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_GUESS_WIDEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -284,8 +284,10 @@ pub(crate) const OPT_V3_ELIDE_PROVEN_CLAMPS: u32 = 1 << 1;     // 0x02
 pub(crate) const OPT_V3_COALESCE_T252_AND_OVERLAP: u32 = 1 << 2; // 0x04
 pub(crate) const OPT_V3_SATURATE_CLEARS_RISKY: u32 = 1 << 3;   // 0x08
 pub(crate) const OPT_V3_TRUST_HEAP_CBV_REACH: u32 = 1 << 4;    // 0x10
+pub(crate) const OPT_V3_EXACT_MBCNT_LANE: u32 = 1 << 5;        // 0x20
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
+/// (The two Cycle 14 passes stay opt-in: `0x3F` names them.)
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
 
 /// Every [`opt_v3`] pass a mask may name: the default set and the two
@@ -367,15 +369,65 @@ mod structural_switch_tests {
     }
 }
 
-/// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` lowering
-/// for non-transcendental operands (`LARP_SHADER_FAST_LEGACY_MUL=1` enables; off by default).
-pub fn fast_legacy_mul() -> bool {
+/// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32`
+/// lowering for non-transcendental operands (`LARP_SHADER_FAST_LEGACY_MUL`):
+/// `0` off; `1` the guard is kept on every value a reciprocal, logarithm,
+/// exponential or division can reach, however far downstream (the taint
+/// propagates through every float operation); `2` the same taint with two
+/// exact refinements (a `v_fract_f32` clears it, and a reciprocal or
+/// reciprocal square root of a provably positive finite value seeds none).
+///
+/// Modes `>= 2` never reach a pixel program that writes depth
+/// ([`lower::legacy_mul_mode_for`]) nor a software division's own block.
+pub fn fast_legacy_mul_mode() -> u8 {
     #[cfg(test)]
     if let Some(v) = TEST_FAST_LEGACY_MUL.get() {
         return v;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_FAST_LEGACY_MUL").is_some_and(|v| v == "1"))
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_fast_legacy_mul(std::env::var("LARP_SHADER_FAST_LEGACY_MUL").ok().as_deref()))
+}
+
+/// [`fast_legacy_mul_mode`] as the on/off switch the earlier passes read
+/// (`mode >= 1`).
+pub fn fast_legacy_mul() -> bool {
+    fast_legacy_mul_mode() >= 1
+}
+
+/// `LARP_SHADER_FAST_LEGACY_MUL`'s value as a mode: `1` or `2` (a larger
+/// number is the last mode there is), the switches `1` used to take (`on`,
+/// `true`, `yes`) as mode `1`, and anything else off.
+fn parse_fast_legacy_mul(value: Option<&str>) -> u8 {
+    let Some(value) = value.map(str::trim).map(str::to_ascii_lowercase) else {
+        return 0;
+    };
+    if matches!(value.as_str(), "on" | "true" | "yes") {
+        return 1;
+    }
+    value.parse::<u8>().map_or(0, |m| m.min(2))
+}
+
+#[cfg(test)]
+mod fast_legacy_mul_switch_tests {
+    use super::parse_fast_legacy_mul;
+
+    #[test]
+    fn the_legacy_multiply_switch_is_a_mode() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("x")] {
+            assert_eq!(parse_fast_legacy_mul(off), 0, "{off:?}");
+        }
+        for (value, mode) in [
+            (Some("1"), 1),
+            (Some(" 2 "), 2),
+            (Some("on"), 1),
+            (Some("True"), 1),
+            (Some("yes"), 1),
+            // (the last mode there is: a newer switch is not an older one)
+            (Some("9"), 2),
+        ] {
+            assert_eq!(parse_fast_legacy_mul(value), mode, "{value:?}");
+        }
+    }
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

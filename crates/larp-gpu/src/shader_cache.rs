@@ -96,6 +96,11 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
             larp_shader::emit::opt_v2_mask(),
             larp_shader::emit::fast_legacy_mul(),
         );
+        // The legacy-multiply lowering's mode (`LARP_SHADER_FAST_LEGACY_MUL`):
+        // modes `0` and `1` are keyed by [`hash_opt_v2`] above, exactly as
+        // they were; the exact and direct-only refinements (`2`, `3`) name
+        // their own translations.
+        hash_fast_legacy_mode(&mut hash, larp_shader::emit::fast_legacy_mul_mode());
         // The third structural optimizer (`LARP_SHADER_OPT_V3`), the same way:
         // nothing at all with it off, so the key stays the one it had, and its
         // mask with it on, so every mask keeps its own translations.
@@ -145,6 +150,17 @@ fn hash_opt_v2(hash: &mut blake3::Hasher, on: bool, mask: u32, legacy_mul: bool)
         // (The legacy-multiply lowering can run on its own; its runs must not
         // be served the strict translations.)
         hash.update(b"shader-fast-legacy-mul");
+    }
+}
+
+/// [`build_hash`]'s section for the legacy-multiply lowering's mode
+/// (`LARP_SHADER_FAST_LEGACY_MUL`): nothing for the modes [`hash_opt_v2`]
+/// already keys (`0`, `1`), and the mode byte for the exact (`2`) and
+/// direct-only (`3`) refinements, which translate differently.
+fn hash_fast_legacy_mode(hash: &mut blake3::Hasher, mode: u8) {
+    if mode >= 2 {
+        hash.update(b"fast-legacy-mul-mode");
+        hash.update(&[mode]);
     }
 }
 
@@ -549,7 +565,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
 
 #[cfg(test)]
 mod fast_shader_tests {
-    use super::{build_hash, hash_opt_v2, hash_opt_v3, hash_structural_passes};
+    use super::{build_hash, hash_fast_legacy_mode, hash_opt_v2, hash_opt_v3, hash_structural_passes};
 
     /// `LARP_FAST_SHADER` bitmask for bitmask: a run with the pass on (or on another
     /// mask, for a bisect) gets its own shader cache, never the strict translations.
@@ -637,5 +653,54 @@ mod fast_shader_tests {
         assert_ne!(no_elide, neither);
         assert_ne!(no_split, neither);
         assert_ne!(no_guess, neither);
+    }
+
+    /// The legacy-multiply lowering's two refinements (`LARP_SHADER_FAST_LEGACY_MUL=2`
+    /// and `3`) translate differently from each other and from mode `1`, so each
+    /// names its own cache; modes `0` and `1` add nothing here, as they are keyed
+    /// by [`hash_opt_v2`].
+    #[test]
+    fn each_legacy_multiply_mode_has_its_own_cache() {
+        let key = |mode: u8| {
+            let mut h = blake3::Hasher::new();
+            hash_opt_v2(&mut h, false, 0x73, mode >= 1);
+            hash_fast_legacy_mode(&mut h, mode);
+            h.finalize()
+        };
+        let (off, one, two, three) = (key(0), key(1), key(2), key(3));
+        assert_eq!(
+            {
+                let mut h = blake3::Hasher::new();
+                hash_opt_v2(&mut h, false, 0x73, true);
+                hash_fast_legacy_mode(&mut h, 1);
+                h.finalize()
+            },
+            one,
+            "mode 1 writes what mode 1 wrote: the refinement adds no bytes below 2"
+        );
+        assert_ne!(off, one, "the lowering on is not the lowering off");
+        for (name, other) in [("2", two), ("3", three)] {
+            assert_ne!(one, other, "mode {name} must not share mode 1's cache");
+        }
+        assert_ne!(two, three, "the exact and direct-only modes differ");
+    }
+
+    /// The two Cycle 14 `LARP_SHADER_OPT_V3` passes (`0x10`, `0x20`) are named
+    /// by the mask, so `0x3F` never shares the `0x0F` translations.
+    #[test]
+    fn the_cycle14_opt_v3_bits_have_their_own_cache() {
+        let key = |mask: u32| {
+            let mut h = blake3::Hasher::new();
+            hash_opt_v3(&mut h, true, mask);
+            h.finalize()
+        };
+        let (base, reach, mbcnt, all) = (key(0x0F), key(0x1F), key(0x2F), key(0x3F));
+        assert_eq!(key(0x0F), base, "the default set keeps its key");
+        for (name, other) in [("0x1F", reach), ("0x2F", mbcnt), ("0x3F", all)] {
+            assert_ne!(base, other, "{name} must not share 0x0F's cache");
+        }
+        assert_ne!(reach, mbcnt, "each bit is its own key");
+        assert_ne!(reach, all);
+        assert_ne!(mbcnt, all);
     }
 }

@@ -1687,6 +1687,28 @@ mod tests {
 
 #[cfg(test)]
 impl Module {
+    /// Whether the module calls a `dx.op` whose name starts with `prefix`.
+    pub(crate) fn has_call(&self, prefix: &str) -> bool {
+        self.insts.iter().any(|inst| match &inst.op {
+            Op::Call(f, _) => self.funcs[*f as usize].name.starts_with(prefix),
+            _ => false,
+        })
+    }
+
+    /// How many float compares the module makes (`Op::Cmp` with a float
+    /// predicate: the legacy multiply's zero guard is one).
+    pub(crate) fn float_compares(&self) -> usize {
+        self.insts
+            .iter()
+            .filter(|inst| matches!(inst.op, Op::Cmp(p, ..) if p <= pred::TRUE))
+            .count()
+    }
+
+    /// Every instruction the module holds.
+    pub(crate) fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     pub(crate) fn has_fmad(&self) -> bool {
         self.insts.iter().any(|inst| match &inst.op {
             Op::Call(f, args) => {

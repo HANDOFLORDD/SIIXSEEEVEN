@@ -745,6 +745,14 @@ struct Lower<'a> {
     /// DXIL float values that may hold `+-Inf` or `NaN` from transcendental/div
     /// sources, used to keep opt-in `LARP_SHADER_FAST_LEGACY_MUL` safe.
     risky_floats: HashSet<V>,
+    /// IR values the `FLM=2` refinement proves finite (a reciprocal or
+    /// reciprocal square root of a maximum with a finite positive normal
+    /// constant): they seed no taint ([`risky_ir_values`]).
+    exact_finite: HashSet<Value>,
+    /// `v_mbcnt_lo_u32_b32(-1, 0)`'s result and the console lane it counted
+    /// the bits of an all-ones mask below: `v_mbcnt_hi_u32_b32(-1, that)` is
+    /// that lane itself (`OPT_V3_EXACT_MBCNT_LANE`).
+    mbcnt_lo: Option<(V, V)>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -811,9 +819,35 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
 
 /// Conservatively identifies IR values produced by transcendental/division
 /// instructions (`v_rcp_*`, `v_rsq_*`, `v_log_*`, `v_exp_*`, `v_div_*`) and
-/// propagated through unclamped float arithmetic, moves, selects, and phis.
-fn risky_ir_values(p: &Program) -> HashSet<Value> {
+/// propagated through float arithmetic, moves, selects, and phis.
+///
+/// `mode` is the launch's [`super::fast_legacy_mul_mode`], as the program may
+/// use it (`<= 1` for a pixel program that writes depth,
+/// [`legacy_mul_mode_for`]):
+/// - `0`/`1`: every one of those instructions seeds the taint and it
+///   propagates through every float operation, however far downstream.
+/// - `2`: the same, but a reciprocal or reciprocal square root whose source
+///   is a maximum with a finite positive normal constant seeds nothing
+///   (`1 / max(x, k)` is positive and finite: `FMax` answers its non-`NaN`
+///   operand, and a reciprocal of `+Inf` or of `>= k > 0` is finite), and a
+///   `v_fract_f32` clears what it read ([`Lower::legacy_mul_taint_through`]).
+fn risky_ir_values(p: &Program, mode: u8) -> Taint {
+    // The instruction that wrote each value (its only writer, as the rename
+    // makes it): what a reciprocal's source came from.
+    let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(reg, w) in &inst.writes {
+                if matches!(reg, Reg::V(_) | Reg::S(_)) {
+                    defs.insert(w, (b, i));
+                }
+            }
+        }
+    }
     let mut risky = HashSet::new();
+    // (mode 2: the results of reciprocals whose source is a maximum with a
+    // finite positive normal constant, which seed nothing.)
+    let mut finite = HashSet::new();
     let order = crate::ir::reverse_postorder(&p.blocks);
     loop {
         let mut changed = false;
@@ -825,21 +859,30 @@ fn risky_ir_values(p: &Program) -> HashSet<Value> {
             }
             for inst in &p.blocks[b].insts {
                 let name = inst.name();
-                let seed = matches!(
-                    name,
-                    "v_rcp_f32"
-                        | "v_rcp_iflag_f32"
-                        | "v_rsq_f32"
-                        | "v_log_f32"
-                        | "v_exp_f32"
-                        | "v_div_scale_f32"
-                        | "v_div_fmas_f32"
-                        | "v_div_fixup_f32"
-                        | "v_rcp_f16"
-                        | "v_rsq_f16"
-                        | "v_log_f16"
-                        | "v_exp_f16"
-                );
+                let idle = mode >= 2
+                    && matches!(name, "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32")
+                    && positive_max_source(p, inst, &defs);
+                if idle {
+                    for &(_, w) in &inst.writes {
+                        finite.insert(w);
+                    }
+                }
+                let seed = !idle
+                    && matches!(
+                        name,
+                        "v_rcp_f32"
+                            | "v_rcp_iflag_f32"
+                            | "v_rsq_f32"
+                            | "v_log_f32"
+                            | "v_exp_f32"
+                            | "v_div_scale_f32"
+                            | "v_div_fmas_f32"
+                            | "v_div_fixup_f32"
+                            | "v_rcp_f16"
+                            | "v_rsq_f16"
+                            | "v_log_f16"
+                            | "v_exp_f16"
+                    );
                 let clamp = matches!(&inst.fields, Fields::Valu(v) if v.clamp);
                 let propagate = !clamp
                     && (name == "v_mov_b32"
@@ -875,9 +918,75 @@ fn risky_ir_values(p: &Program) -> HashSet<Value> {
             }
         }
         if !changed {
-            return risky;
+            return Taint { risky, finite };
         }
     }
+}
+
+/// [`risky_ir_values`]'s answer: the values a reciprocal, logarithm,
+/// exponential or division can make `+-Inf`/`NaN` (the multiply's zero guard
+/// is needed on them), and the ones an `FLM=2` refinement proves finite (a
+/// reciprocal of a maximum with a finite positive normal constant), which
+/// seed none.
+struct Taint {
+    risky: HashSet<Value>,
+    finite: HashSet<Value>,
+}
+
+/// Whether `inst` — a `v_rcp_f32`, `v_rcp_iflag_f32` or `v_rsq_f32` — reads
+/// a maximum of a finite positive normal constant, `max(x, k)` with
+/// `k > 0` and normal: its result is at least `k` (`FMax` answers the
+/// non-`NaN` operand) and at most `+Inf`, so a reciprocal or reciprocal
+/// square root of it is finite (`1 / +Inf` is `+0`), never `NaN` and never
+/// `0 * Inf`. `FLM=2` therefore needs no zero guard on a multiply of it.
+fn positive_max_source(p: &Program, inst: &Inst, defs: &HashMap<Value, (usize, usize)>) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let value = match v.src.first() {
+        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+        Some(&Operand::Scalar { code, .. }) if code != NULL => inst.read(Reg::S(code)),
+        _ => None,
+    };
+    let Some((b, i)) = value.and_then(|value| defs.get(&value).copied()) else {
+        return false;
+    };
+    let producer = &p.blocks[b].insts[i];
+    if producer.name() != "v_max_f32" {
+        return false;
+    }
+    let Fields::Valu(pv) = &producer.fields else {
+        return false;
+    };
+    pv.src.iter().any(|op| {
+        float_source(op).is_some_and(|k| k > 0.0 && k.is_finite() && k.is_normal())
+    })
+}
+
+/// The float constant a source operand names, if it is one.
+fn float_source(op: &Operand) -> Option<f32> {
+    match *op {
+        Operand::Literal(bits) => Some(f32::from_bits(bits)),
+        // (the inline float sources of RDNA 2)
+        Operand::Const(240) => Some(0.5),
+        Operand::Const(241) => Some(-0.5),
+        Operand::Const(242) => Some(1.0),
+        Operand::Const(243) => Some(-1.0),
+        Operand::Const(244) => Some(2.0),
+        Operand::Const(245) => Some(-2.0),
+        Operand::Const(246) => Some(4.0),
+        Operand::Const(247) => Some(-4.0),
+        Operand::Const(248) => Some(std::f32::consts::FRAC_1_PI / 2.0),
+        _ => None,
+    }
+}
+
+/// The legacy-multiply mode a program may use (`0`..`3`): a pixel program
+/// that writes depth (`Target::Depth`) keeps the conservative modes (`0`/`1`)
+/// whatever the launch asked for, so an exported depth is never made from a
+/// multiply that dropped its `0 * Inf = 0` guard.
+pub(crate) fn legacy_mul_mode_for(has_depth_export: bool, asked: u8) -> u8 {
+    if has_depth_export { asked.min(1) } else { asked }
 }
 
 /// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
@@ -3193,6 +3302,9 @@ impl<'a> Lower<'a> {
         // The module's clean-up (`nsz` identities, bit 3) reads this: depth-exporting
         // shaders keep every float operation exactly as the console wrote it.
         s.m.fast = float_bits(has_depth_export, fast_shader_bits());
+        // What a reciprocal, logarithm, exponential or division can make
+        // `+-Inf`/`NaN` (the legacy multiply's zero guard is kept on those).
+        let taint = risky_ir_values(p, legacy_mul_mode_for(has_depth_export, super::fast_legacy_mul_mode()));
         Lower {
             s,
             has_depth_export,
@@ -3323,8 +3435,10 @@ impl<'a> Lower<'a> {
                     })
                 })
                 .collect(),
-            risky_ir: risky_ir_values(p),
+            risky_ir: taint.risky,
             risky_floats: HashSet::new(),
+            exact_finite: taint.finite,
+            mbcnt_lo: None,
         }
     }
 
@@ -5171,6 +5285,7 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
+
                 if self.risky_ir.contains(&val) {
                     self.risky_floats.insert(f);
                 }
@@ -5572,6 +5687,30 @@ impl<'a> Lower<'a> {
             && !self.s.m.is_inf_or_nan_f32_const(b)
     }
 
+    /// The legacy-multiply mode this program may use: [`super::fast_legacy_mul_mode`]
+    /// with the depth-export ceiling of [`legacy_mul_mode_for`].
+    fn legacy_mul_mode(&self) -> u8 {
+        legacy_mul_mode_for(self.has_depth_export, super::fast_legacy_mul_mode())
+    }
+
+    /// Whether a float written by `name` carries the `0 * Inf = 0` taint of the
+    /// values it read ([`Self::legacy_mul_mode`]): mode `2` clears it at a
+    /// `v_fract_f32` (which reads a finite value as `[0, 1)`), and mode `3`
+    /// passes it through copies and a division's own instructions alone.
+    fn legacy_mul_taint_through(&self, name: &str) -> bool {
+        match self.legacy_mul_mode() {
+            0 | 1 => true,
+            2 => name != "v_fract_f32",
+            _ => true,
+        }
+    }
+
+    /// Whether the `FLM=2` refinement proves `inst`'s result finite, so it
+    /// seeds no `0 * Inf = 0` taint ([`risky_ir_values`]).
+    fn exact_result(&self, inst: &Inst) -> bool {
+        inst.writes.iter().any(|&(_, w)| self.exact_finite.contains(&w))
+    }
+
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
@@ -5584,7 +5723,7 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.f32(0);
             return self.fmad(a, b, zero);
         }
-        if super::fast_legacy_mul() && !self.div_chain_blocks[self.cur_ir] && self.safe_fast_legacy(a, b) {
+        if self.legacy_mul_mode() >= 1 && !self.div_chain_blocks[self.cur_ir] && self.safe_fast_legacy(a, b) {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -6487,7 +6626,10 @@ impl<'a> Lower<'a> {
             && self.bounded_finite(inst);
         let risky = !v.clamp
             && !bounded
-            && (self.risky_floats.contains(&f) || inst.reads.iter().any(|&(_, rv)| self.risky_ir.contains(&rv)));
+            && (self.risky_floats.contains(&f)
+                || (inst.reads.iter().any(|&(_, rv)| self.risky_ir.contains(&rv))
+                    && self.legacy_mul_taint_through(inst.name())));
+
         match (guard, Self::sdwa_dst(inst), inst.write(reg)) {
             // The register's new value as a float too, which its float reads take as it is.
             (None, None, Some(new)) => {
@@ -11262,7 +11404,7 @@ impl<'a> Lower<'a> {
                             && ((super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD)
                                 && (self.s.m.is_finite_nonzero_f32_const(a)
                                     || self.s.m.is_finite_nonzero_f32_const(bb)))
-                                || (super::fast_legacy_mul() && self.safe_fast_legacy(a, bb)))
+                                || (self.legacy_mul_mode() >= 1 && self.safe_fast_legacy(a, bb)))
                         {
                             self.fmad(a, bb, acc)
                         } else {
@@ -11280,7 +11422,7 @@ impl<'a> Lower<'a> {
                         && ((super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD)
                             && (self.s.m.is_finite_nonzero_f32_const(a)
                                 || self.s.m.is_finite_nonzero_f32_const(bb)))
-                            || (super::fast_legacy_mul() && self.safe_fast_legacy(a, bb)))
+                            || (self.legacy_mul_mode() >= 1 && self.safe_fast_legacy(a, bb)))
                     {
                         self.fmad(a, bb, cc)
                     } else {
@@ -11326,7 +11468,12 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.bin(c, Bin::SDiv, one, a)
                 };
-                self.risky_floats.insert(r);
+                // (`FLM=2`: `1 / max(x, k)` with `k` a finite positive normal
+                // constant is finite, so it seeds no taint: see
+                // [`positive_max_source`].)
+                if !self.exact_result(inst) {
+                    self.risky_floats.insert(r);
+                }
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11351,7 +11498,7 @@ impl<'a> Lower<'a> {
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
                 };
-                if matches!(op, 21 | 23 | 25) {
+                if matches!(op, 21 | 23 | 25) && !self.exact_result(inst) {
                     self.risky_floats.insert(r);
                 }
                 float(self, r)
@@ -12893,6 +13040,44 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                // An all-ones mask counts the lanes of the console wave
+                // below this one, which is the lane itself: `min(lane, 32)`
+                // for the low half, `max(lane - 32, 0)` for the high one, and
+                // the two together are the lane
+                // (`OPT_V3_EXACT_MBCNT_LANE`). No shifts, compares, selects
+                // or bit counts.
+                if super::opt_v3_bit(super::OPT_V3_EXACT_MBCNT_LANE) && self.s.m.const_i32(a) == Some(u32::MAX) {
+                    let (k32, z) = (k(self, 32), k(self, 0));
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let n = if self.x.native.wave64 {
+                            self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[lane, k32])
+                        } else {
+                            lane
+                        };
+                        if self.s.m.const_i32(b) == Some(0) {
+                            if self.x.native.wave64 {
+                                self.mbcnt_lo = Some((n, lane));
+                            }
+                            return Ok(n);
+                        }
+                        return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                    }
+                    // (A wave of 32 lanes has no high half: the count below 32
+                    // is zero, and src1 is the answer.)
+                    if !self.x.native.wave64 {
+                        return Ok(b);
+                    }
+                    if self.mbcnt_lo == Some((b, lane)) {
+                        // `min(lane, 32) + max(lane - 32, 0)` is the lane, for
+                        // every lane of a console wave of 64.
+                        self.mbcnt_lo = None;
+                        return Ok(lane);
+                    }
+                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let below = self.s.m.select(c, low, z, t);
+                    return Ok(self.s.m.bin(c, Bin::Add, below, b));
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -16073,14 +16258,24 @@ mod int_image_load_tests {
     /// Sets the opt-in switches for a test and puts them back after it.
     struct OptGuard {
         prev_v2: Option<bool>,
-        prev_fast: Option<bool>,
+        prev_fast: Option<u8>,
+        prev_v3: Option<bool>,
     }
 
     impl OptGuard {
         fn set(v2: bool, fast: bool) -> Self {
+            Self::set_mode(v2, u8::from(fast))
+        }
+
+        fn set_mode(v2: bool, mode: u8) -> Self {
+            Self::set_switches(v2, mode, false)
+        }
+
+        fn set_switches(v2: bool, mode: u8, v3: bool) -> Self {
             Self {
                 prev_v2: crate::emit::TEST_OPT_V2.replace(Some(v2)),
-                prev_fast: crate::emit::TEST_FAST_LEGACY_MUL.replace(Some(fast)),
+                prev_fast: crate::emit::TEST_FAST_LEGACY_MUL.replace(Some(mode)),
+                prev_v3: crate::emit::TEST_OPT_V3.replace(Some(v3)),
             }
         }
     }
@@ -16089,6 +16284,7 @@ mod int_image_load_tests {
         fn drop(&mut self) {
             crate::emit::TEST_OPT_V2.set(self.prev_v2);
             crate::emit::TEST_FAST_LEGACY_MUL.set(self.prev_fast);
+            crate::emit::TEST_OPT_V3.set(self.prev_v3);
         }
     }
 
@@ -16122,6 +16318,12 @@ mod int_image_load_tests {
     }
 
     fn lower_cs_with(load: Option<[u32; 2]>, body: &[u32]) -> (crate::emit::shader::Shader, Vec<u8>) {
+        lower_cs_wave(load, body, false)
+    }
+
+    /// [`lower_cs_with`] for a console program of waves of 32 (`wave64`
+    /// false) or 64 lanes.
+    fn lower_cs_wave(load: Option<[u32; 2]>, body: &[u32], wave64: bool) -> (crate::emit::shader::Shader, Vec<u8>) {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16142,7 +16344,7 @@ mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -16551,6 +16753,96 @@ mod int_image_load_tests {
             let _g = OptGuard::set(false, false);
             let (sr_off, _) = build_and_lower_cs(&vrcp);
             assert_eq!(sr_off.m.sdiv_flags(), vec![0]);
+        }
+    }
+
+    /// `LARP_SHADER_FAST_LEGACY_MUL=2`: `1 / max(x, k)` with a finite positive
+    /// normal constant `k` is finite and seeds no taint, and a `v_fract_f32`
+    /// clears what it read; mode `1` keeps both guarded.
+    #[test]
+    fn the_exact_legacy_multiply_mode_clears_two_taints() {
+        // v_max_f32 v0, v2, 1.0; v_rcp_f32 v0, v0; v_mul_legacy_f32 v0, v0, v2
+        let bounded = [vop2(0x10, 0, 2, 242), vop1(0x02a, 0, 256), vop2(0x07, 0, 0, 258)];
+        // v_rsq_f32 v0, v2; v_fract_f32 v0, v0; v_mul_legacy_f32 v0, v0, v2
+        let fracted = [vop1(0x02e, 0, 258), vop1(0x020, 0, 256), vop2(0x07, 0, 0, 258)];
+
+        {
+            let _g = OptGuard::set_mode(false, 1);
+            let (s, _) = build_and_lower_cs(&bounded);
+            assert_eq!(s.m.float_compares(), 2, "mode 1 guards the reciprocal of a maximum");
+            let (sf, _) = build_and_lower_cs(&fracted);
+            assert_eq!(
+                sf.m.float_compares(),
+                3,
+                "mode 1 keeps the fract's taint (the guard is two compares, the fract one)"
+            );
+        }
+        {
+            let _g = OptGuard::set_mode(false, 2);
+            let (s, _) = build_and_lower_cs(&bounded);
+            assert_eq!(s.m.float_compares(), 0, "mode 2: 1 / max(x, k) needs no zero guard");
+            let (sf, _) = build_and_lower_cs(&fracted);
+            assert_eq!(sf.m.float_compares(), 1, "mode 2: only the fract's own compare remains");
+        }
+        // (A maximum of a constant that is not positive normal proves
+        // nothing: zero and a denormal keep the guard.)
+        for (k, literal, name) in [(128u16, None, "0.0"), (0xFF, Some(0x0000_0001u32), "a denormal")] {
+            let mut body = vec![vop2(0x10, 0, 2, k)];
+            body.extend(literal);
+            body.extend_from_slice(&[vop1(0x02a, 0, 256), vop2(0x07, 0, 0, 258)]);
+            let _g = OptGuard::set_mode(false, 2);
+            let (s, _) = build_and_lower_cs(&body);
+            assert_eq!(s.m.float_compares(), 2, "max(x, {name}) keeps the guard");
+        }
+    }
+
+    /// A pixel program that writes depth keeps the conservative modes
+    /// whatever the launch asked for: `Target::Depth` never sees mode `2`
+    /// or `3` (`LARP_SHADER_FAST_LEGACY_MUL`).
+    #[test]
+    fn a_depth_writing_pixel_program_never_uses_the_new_modes() {
+        for asked in 0..=3u8 {
+            assert_eq!(super::legacy_mul_mode_for(true, asked), asked.min(1), "depth, asked {asked}");
+            assert_eq!(super::legacy_mul_mode_for(false, asked), asked, "no depth, asked {asked}");
+        }
+    }
+
+    /// `OPT_V3_EXACT_MBCNT_LANE`: `v_mbcnt_lo_u32_b32(-1, 0)` and the
+    /// `v_mbcnt_hi_u32_b32(-1, lo)` that follows it are the lane itself — no
+    /// shift, compare, select or bit count — for console waves of 32 and of
+    /// 64 lanes.
+    #[test]
+    fn an_all_ones_mbcnt_pair_is_the_lane() {
+        // v_mbcnt_lo_u32_b32 v0, -1, 0; v_mbcnt_hi_u32_b32 v0, -1, v0
+        let mut body = Vec::new();
+        body.extend_from_slice(&vop3(0x365, 0, 255, 128, 0));
+        body.push(0xFFFF_FFFF);
+        body.extend_from_slice(&vop3(0x366, 0, 255, 256, 0));
+        body.push(0xFFFF_FFFF);
+
+        for wave64 in [false, true] {
+            let (plain, _) = {
+                let _g = OptGuard::set_switches(false, 0, false);
+                lower_cs_wave(None, &body, wave64)
+            };
+            let (exact, _) = {
+                let _g = OptGuard::set_switches(false, 0, true);
+                lower_cs_wave(None, &body, wave64)
+            };
+            assert!(
+                plain.m.has_call("dx.op.unaryBits"),
+                "the lane comes from a bit count without the pass (wave64 {wave64})"
+            );
+            assert!(
+                !exact.m.has_call("dx.op.unaryBits"),
+                "no bit count with the pass (wave64 {wave64})"
+            );
+            assert!(
+                exact.m.inst_count() + 4 <= plain.m.inst_count(),
+                "the pair collapses several instructions (wave64 {wave64}: {} vs {})",
+                exact.m.inst_count(),
+                plain.m.inst_count()
+            );
         }
     }
 }

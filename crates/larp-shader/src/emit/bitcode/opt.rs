@@ -4713,7 +4713,7 @@ mod opt_v2_tests {
 
     struct OptGuard {
         prev_v2: Option<bool>,
-        prev_fast: Option<bool>,
+        prev_fast: Option<u8>,
         prev_v3: Option<bool>,
     }
 
@@ -4725,7 +4725,7 @@ mod opt_v2_tests {
         fn set_v3(v2: bool, fast: bool, v3: bool) -> Self {
             Self {
                 prev_v2: crate::emit::TEST_OPT_V2.replace(Some(v2)),
-                prev_fast: crate::emit::TEST_FAST_LEGACY_MUL.replace(Some(fast)),
+                prev_fast: crate::emit::TEST_FAST_LEGACY_MUL.replace(Some(u8::from(fast))),
                 prev_v3: crate::emit::TEST_OPT_V3.replace(Some(v3)),
             }
         }
