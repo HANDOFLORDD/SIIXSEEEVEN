@@ -831,6 +831,12 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
 ///   (`1 / max(x, k)` is positive and finite: `FMax` answers its non-`NaN`
 ///   operand, and a reciprocal of `+Inf` or of `>= k > 0` is finite), and a
 ///   `v_fract_f32` clears what it read ([`Lower::legacy_mul_taint_through`]).
+/// - `3`: only direct transcendental/division results seed, and the taint
+///   passes through copies and division chains alone — no propagation
+///   through `v_add_f`, `v_sub_f`, `v_mul_f`, `v_fma`, `v_mad_f`, `v_max_f`,
+///   `v_min_f`, a `phi` or a `select`. A `v_log_f32`/`v_rcp_f32`/`v_rsq_f32`
+///   result feeds `v_mul_legacy_f32` directly (or through a copy), so
+///   `pow(0, 0)`, `0 * rcp(0)` and `0 * rsq(0)` stay guarded.
 fn risky_ir_values(p: &Program, mode: u8) -> Taint {
     // The instruction that wrote each value (its only writer, as the rename
     // makes it): what a reciprocal's source came from.
@@ -885,27 +891,31 @@ fn risky_ir_values(p: &Program, mode: u8) -> Taint {
                     );
                 let clamp = matches!(&inst.fields, Fields::Valu(v) if v.clamp);
                 let propagate = !clamp
-                    && (name == "v_mov_b32"
-                        || name == "s_mov_b32"
-                        || name == "v_cndmask_b32"
-                        || name.starts_with("v_add_f")
-                        || name.starts_with("v_sub_f")
-                        || name.starts_with("v_subrev_f")
-                        || name.starts_with("v_mul_f")
-                        || name.starts_with("v_mul_legacy")
-                        || name.starts_with("v_fma")
-                        || name.starts_with("v_mad_f")
-                        || name.starts_with("v_madak_f")
-                        || name.starts_with("v_madmk_f")
-                        || name.starts_with("v_mad_legacy")
-                        || name.starts_with("v_mac_f")
-                        || name.starts_with("v_mac_legacy")
-                        || name.starts_with("v_max_f")
-                        || name.starts_with("v_max3_f")
-                        || name.starts_with("v_min_f")
-                        || name.starts_with("v_min3_f")
-                        || name.starts_with("v_med3_f")
-                        || name.starts_with("v_sqrt_f"));
+                    && if mode >= 3 {
+                        copy_only(name) || div_chain_name(name)
+                    } else {
+                        name == "v_mov_b32"
+                            || name == "s_mov_b32"
+                            || name == "v_cndmask_b32"
+                            || name.starts_with("v_add_f")
+                            || name.starts_with("v_sub_f")
+                            || name.starts_with("v_subrev_f")
+                            || name.starts_with("v_mul_f")
+                            || name.starts_with("v_mul_legacy")
+                            || name.starts_with("v_fma")
+                            || name.starts_with("v_mad_f")
+                            || name.starts_with("v_madak_f")
+                            || name.starts_with("v_madmk_f")
+                            || name.starts_with("v_mad_legacy")
+                            || name.starts_with("v_mac_f")
+                            || name.starts_with("v_mac_legacy")
+                            || name.starts_with("v_max_f")
+                            || name.starts_with("v_max3_f")
+                            || name.starts_with("v_min_f")
+                            || name.starts_with("v_min3_f")
+                            || name.starts_with("v_med3_f")
+                            || name.starts_with("v_sqrt_f")
+                    };
                 let is_risky = seed
                     || (propagate && inst.reads.iter().any(|&(_, r)| risky.contains(&r)));
                 if is_risky {
@@ -931,6 +941,24 @@ fn risky_ir_values(p: &Program, mode: u8) -> Taint {
 struct Taint {
     risky: HashSet<Value>,
     finite: HashSet<Value>,
+}
+
+/// Instructions that only move the bits they read: the taint
+/// ([`risky_ir_values`]) passes through them in every mode. (An `abs` or a
+/// negate is a source modifier, not an instruction: a `v_mov_b32` carries
+/// one.)
+fn copy_only(name: &str) -> bool {
+    name == "v_mov_b32" || name == "s_mov_b32"
+}
+
+/// The software division's own instructions ([`Lower::div_chain_blocks`]):
+/// the taint passes through them in every mode, so a divide's result stays
+/// guarded wherever it is used.
+fn div_chain_name(name: &str) -> bool {
+    matches!(
+        name,
+        "v_div_scale_f32" | "v_div_fmas_f32" | "v_div_fixup_f32"
+    )
 }
 
 /// Whether `inst` — a `v_rcp_f32`, `v_rcp_iflag_f32` or `v_rsq_f32` — reads
@@ -5701,7 +5729,7 @@ impl<'a> Lower<'a> {
         match self.legacy_mul_mode() {
             0 | 1 => true,
             2 => name != "v_fract_f32",
-            _ => true,
+            _ => copy_only(name) || div_chain_name(name),
         }
     }
 
@@ -16753,6 +16781,53 @@ mod int_image_load_tests {
             let _g = OptGuard::set(false, false);
             let (sr_off, _) = build_and_lower_cs(&vrcp);
             assert_eq!(sr_off.m.sdiv_flags(), vec![0]);
+        }
+    }
+
+    /// `LARP_SHADER_FAST_LEGACY_MUL=3`: a multiply of a reciprocal, logarithm
+    /// or division result — directly or through a copy — keeps its
+    /// `0 * Inf = 0` guard, while a value a transcendental merely flowed into
+    /// (through an add, a multiply or a `mad`) does not: the multiply is one
+    /// `fmul` and a legacy `mad` one `FMad`.
+    #[test]
+    fn the_direct_legacy_multiply_guard_survives_mode_three() {
+        // (The prologue puts the root constants in v1..v4, so v2 is data;
+        // a VOP source is a VGPR at 256 + n, an SGPR at n.)
+        // v_rcp_f32 v0, v2; v_mul_legacy_f32 v0, v0, v1
+        let direct = [vop1(0x02a, 0, 258), vop2(0x07, 0, 0, 257)];
+        // v_log_f32 v0, v2; v_mov_b32 v1, v0; v_mul_legacy_f32 v0, v1, v2
+        // (a copy carries the guard: `pow(x, y)` is `exp(log(x) * y)`)
+        let copied = [vop1(0x027, 0, 258), vop1(0x001, 1, 256), vop2(0x07, 0, 1, 258)];
+        // v_rsq_f32 v0, v2; v_add_f32 v0, v0, v1; v_mul_legacy_f32 v0, v0, v1
+        let downstream = [vop1(0x02e, 0, 258), vop2(0x03, 0, 0, 257), vop2(0x07, 0, 0, 257)];
+        // v_rsq_f32 v0, v2; v_add_f32 v0, v0, v1; v_mad_legacy_f32 v0, v0, v1, v2
+        let mut downstream_mad = vec![vop1(0x02e, 0, 258), vop2(0x03, 0, 0, 257)];
+        downstream_mad.extend_from_slice(&vop3(0x140, 0, 256, 257, 258));
+
+        for mode in [1u8, 3] {
+            let _g = OptGuard::set_mode(false, mode);
+            for body in [&direct[..], &copied[..]] {
+                let (s, _) = build_and_lower_cs(body);
+                assert!(
+                    s.m.has_fcmp(),
+                    "mode {mode}: a direct transcendental result keeps its guard"
+                );
+            }
+        }
+        {
+            let _g = OptGuard::set_mode(false, 1);
+            let (s, _) = build_and_lower_cs(&downstream);
+            assert!(s.m.has_fcmp(), "mode 1: the taint reaches downstream multiplies");
+            let (sm, _) = build_and_lower_cs(&downstream_mad);
+            assert!(sm.m.has_fcmp(), "mode 1: nor is a downstream legacy mad freed");
+        }
+        {
+            let _g = OptGuard::set_mode(false, 3);
+            let (s, _) = build_and_lower_cs(&downstream);
+            assert_eq!(s.m.float_compares(), 0, "mode 3: a downstream multiply is one fmul");
+            let (sm, _) = build_and_lower_cs(&downstream_mad);
+            assert_eq!(sm.m.float_compares(), 0, "mode 3: and a downstream legacy mad one FMad");
+            assert!(sm.m.has_fmad(), "the legacy mad fuses");
         }
     }
 

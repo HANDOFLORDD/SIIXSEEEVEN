@@ -375,7 +375,11 @@ mod structural_switch_tests {
 /// exponential or division can reach, however far downstream (the taint
 /// propagates through every float operation); `2` the same taint with two
 /// exact refinements (a `v_fract_f32` clears it, and a reciprocal or
-/// reciprocal square root of a provably positive finite value seeds none).
+/// reciprocal square root of a provably positive finite value seeds none);
+/// `3` the direct guard alone: the taint passes through copies and division
+/// chains only, so a multiply of a reciprocal/logarithm/division result —
+/// directly or through a copy — keeps its `0 * Inf = 0` guard while every
+/// other multiply lowers to one `fmul` and every legacy `mad` to one `FMad`.
 ///
 /// Modes `>= 2` never reach a pixel program that writes depth
 /// ([`lower::legacy_mul_mode_for`]) nor a software division's own block.
@@ -394,9 +398,9 @@ pub fn fast_legacy_mul() -> bool {
     fast_legacy_mul_mode() >= 1
 }
 
-/// `LARP_SHADER_FAST_LEGACY_MUL`'s value as a mode: `1` or `2` (a larger
-/// number is the last mode there is), the switches `1` used to take (`on`,
-/// `true`, `yes`) as mode `1`, and anything else off.
+/// `LARP_SHADER_FAST_LEGACY_MUL`'s value as a mode: `1`, `2` or `3` (a
+/// larger number is the last mode there is), the switches `1` used to take
+/// (`on`, `true`, `yes`) as mode `1`, and anything else off.
 fn parse_fast_legacy_mul(value: Option<&str>) -> u8 {
     let Some(value) = value.map(str::trim).map(str::to_ascii_lowercase) else {
         return 0;
@@ -404,7 +408,7 @@ fn parse_fast_legacy_mul(value: Option<&str>) -> u8 {
     if matches!(value.as_str(), "on" | "true" | "yes") {
         return 1;
     }
-    value.parse::<u8>().map_or(0, |m| m.min(2))
+    value.parse::<u8>().map_or(0, |m| m.min(3))
 }
 
 #[cfg(test)]
@@ -419,11 +423,12 @@ mod fast_legacy_mul_switch_tests {
         for (value, mode) in [
             (Some("1"), 1),
             (Some(" 2 "), 2),
+            (Some("3"), 3),
             (Some("on"), 1),
             (Some("True"), 1),
             (Some("yes"), 1),
             // (the last mode there is: a newer switch is not an older one)
-            (Some("9"), 2),
+            (Some("9"), 3),
         ] {
             assert_eq!(parse_fast_legacy_mul(value), mode, "{value:?}");
         }
