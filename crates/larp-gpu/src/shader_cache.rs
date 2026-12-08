@@ -703,4 +703,32 @@ mod fast_shader_tests {
         assert_ne!(reach, all);
         assert_ne!(mbcnt, all);
     }
+
+    /// The Cycle 15 `LARP_SHADER_OPT_V3` passes (`0x40`, `0x80`, `0x100`) are
+    /// named by the mask too: `0x3F` and `0x1FF` never share a cache, and
+    /// neither does the default `0x0F` set.
+    #[test]
+    fn the_cycle15_opt_v3_bits_have_their_own_cache() {
+        let key = |mask: u32| {
+            let mut h = blake3::Hasher::new();
+            hash_opt_v3(&mut h, true, mask);
+            h.finalize()
+        };
+        let (dflt, c14, dedup, clamp, diet, all) =
+            (key(0x0F), key(0x3F), key(0x7F), key(0xFF), key(0x1FF), key(0x1FF));
+        assert_eq!(dflt, key(0x0F), "the default set keeps its key");
+        assert_eq!(c14, key(0x3F), "Cycle 14 keeps its key");
+        for (name, other) in [
+            ("0x3F", c14),
+            ("0x7F", dedup),
+            ("0xFF", clamp),
+            ("0x1FF", diet),
+        ] {
+            assert_ne!(dflt, other, "{name} must not share 0x0F's cache");
+        }
+        for (a, b) in [(c14, dedup), (dedup, clamp), (clamp, diet)] {
+            assert_ne!(a, b, "each mask is its own key");
+        }
+        assert_eq!(all, diet, "0x1FF names every Cycle 15 bit");
+    }
 }

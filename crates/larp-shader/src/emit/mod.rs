@@ -287,13 +287,14 @@ pub(crate) const OPT_V3_TRUST_HEAP_CBV_REACH: u32 = 1 << 4;    // 0x10
 pub(crate) const OPT_V3_EXACT_MBCNT_LANE: u32 = 1 << 5;        // 0x20
 pub(crate) const OPT_V3_DEDUP_HEAP_HANDLES: u32 = 1 << 6;      // 0x40
 pub(crate) const OPT_V3_CLAMP_AND_VEC_LOADS: u32 = 1 << 7;     // 0x80
+pub(crate) const OPT_V3_BITCAST_AND_SELECT_DIET: u32 = 1 << 8; // 0x100
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
 /// (The Cycle 14/15 passes stay opt-in via `LARP_SHADER_OPT_V3_MASK`.)
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
 
 /// Every [`opt_v3`] pass a mask may name.
-pub(crate) const OPT_V3_MASKABLE: u32 = 0xFF;
+pub(crate) const OPT_V3_MASKABLE: u32 = 0x1FF;
 
 /// The [`opt_v3`] passes the run asks for: [`OPT_V3_ALL`] unless
 /// `LARP_SHADER_OPT_V3_MASK` (decimal or `0x` hex) narrows them.
@@ -367,6 +368,27 @@ mod structural_switch_tests {
         for off in [Some("0"), Some("off"), Some(" FALSE "), Some("No")] {
             assert!(!parse_opt_out(off), "{off:?}");
         }
+    }
+
+    /// The default `OPT_V3_ALL` set stays `0x0F`; the Cycle 15 bits widen what
+    /// a mask may name to `0x1FF` without changing the default.
+    #[test]
+    fn the_opt_v3_mask_names_every_cycle15_bit_but_the_default_set_is_unchanged() {
+        use super::{
+            OPT_V3_ALL, OPT_V3_BITCAST_AND_SELECT_DIET, OPT_V3_CLAMP_AND_VEC_LOADS,
+            OPT_V3_DEDUP_HEAP_HANDLES, OPT_V3_MASKABLE,
+        };
+        assert_eq!(OPT_V3_ALL, 0x0F);
+        assert_eq!(OPT_V3_MASKABLE, 0x1FF);
+        assert_eq!(OPT_V3_DEDUP_HEAP_HANDLES, 0x40);
+        assert_eq!(OPT_V3_CLAMP_AND_VEC_LOADS, 0x80);
+        assert_eq!(OPT_V3_BITCAST_AND_SELECT_DIET, 0x100);
+        assert_eq!(OPT_V3_ALL & !OPT_V3_MASKABLE, 0, "every default bit is nameable");
+        assert_eq!(
+            OPT_V3_MASKABLE & !OPT_V3_ALL,
+            0x1F0,
+            "the opt-in bits are Cycle 14's 0x10/0x20 and Cycle 15's 0x40/0x80/0x100"
+        );
     }
 }
 

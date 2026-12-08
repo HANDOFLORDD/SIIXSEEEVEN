@@ -567,6 +567,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.elide_masked_selects();
                     changed |= self.split_i64_pair_eq();
+                    changed |= self.bitcast_and_select_diet();
                     changed |= self.prune();
                 }
                 if !changed {
@@ -583,6 +584,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     self.prune();
                 }
+            }
+            if passes & FOLD != 0 && self.fold_typed_raw_loads() {
+                self.merge(passes);
             }
         }
         if passes & DEAD != 0 {
@@ -2818,6 +2822,384 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`OPT_V3_BITCAST_AND_SELECT_DIET`] (`0x100`): `shl(lshr(x, k), m)` with
+    /// `k >= m` is `and(lshr(x, k - m), mask)`, and the redundant `select`
+    /// forms (`select(c, x, x)`, an inverted condition, an inner select under
+    /// the same condition, `bitcast(select(c, bitcast(a), bitcast(b)))`) fold
+    /// here as well, so they no longer depend on `LARP_SHADER_OPT_V2`. Every
+    /// rewrite is exact for every 32-bit input.
+    fn bitcast_and_select_diet(&mut self) -> bool {
+        if !crate::emit::opt_v3_bit(crate::emit::OPT_V3_BITCAST_AND_SELECT_DIET) {
+            return false;
+        }
+        let mut changed = false;
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(s) = v {
+                        uses[s as usize] = uses[s as usize].saturating_add(1);
+                    }
+                });
+            }
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(s) = v {
+                        uses[s as usize] = uses[s as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                uses[c as usize] = uses[c as usize].saturating_add(1);
+            }
+        }
+        let ids: Vec<u32> = self.blocks.iter().flat_map(|b| b.body.iter().copied()).collect();
+        for id in ids {
+            match self.insts[id as usize].op.clone() {
+                Op::Select(mut c, mut t, mut f) => {
+                    if t == f {
+                        repl[id as usize] = Some(t);
+                        changed = true;
+                        continue;
+                    }
+                    let mut inner = false;
+                    if let V::Inst(ci) = c
+                        && let Op::Bin(Bin::Xor, x, y) = self.insts[ci as usize].op
+                    {
+                        let inverted = if self.int_k(y) == Some((1, 1)) {
+                            Some(x)
+                        } else if self.int_k(x) == Some((1, 1)) {
+                            Some(y)
+                        } else {
+                            None
+                        };
+                        if let Some(nc) = inverted {
+                            (c, t, f) = (nc, f, t);
+                            inner = true;
+                        }
+                    }
+                    while let V::Inst(x) = t
+                        && let Op::Select(c2, t2, _) = self.insts[x as usize].op
+                        && c2 == c
+                    {
+                        (t, inner) = (t2, true);
+                    }
+                    while let V::Inst(x) = f
+                        && let Op::Select(c2, _, f2) = self.insts[x as usize].op
+                        && c2 == c
+                    {
+                        (f, inner) = (f2, true);
+                    }
+                    if t == f {
+                        repl[id as usize] = Some(t);
+                        changed = true;
+                    } else if inner {
+                        self.insts[id as usize].op = Op::Select(c, t, f);
+                        changed = true;
+                    }
+                }
+                Op::Cast(Cast::Bitcast, x) => {
+                    let ty = self.insts[id as usize].ty;
+                    if let V::Inst(si) = x
+                        && let Op::Select(c, a, b) = self.insts[si as usize].op
+                    {
+                        let arm = |m: &Module, v: V| -> Option<V> {
+                            let V::Inst(k) = v else { return None };
+                            match m.insts[k as usize].op {
+                                Op::Cast(Cast::Bitcast, inner) if m.type_of(inner) == ty => Some(inner),
+                                _ => None,
+                            }
+                        };
+                        if let (Some(fa), Some(fb)) = (arm(self, a), arm(self, b)) {
+                            self.insts[id as usize].op = Op::Select(c, fa, fb);
+                            changed = true;
+                        }
+                    }
+                }
+                Op::Bin(Bin::Shl, a, b) => {
+                    let ty = self.insts[id as usize].ty;
+                    if self.int_bits(ty) != Some(32) {
+                        continue;
+                    }
+                    let Some((32, m)) = self.int_k(b) else { continue };
+                    let V::Inst(li) = a else { continue };
+                    if self.insts[li as usize].ty != ty {
+                        continue;
+                    }
+                    let Op::Bin(Bin::LShr, x, kb) = self.insts[li as usize].op else {
+                        continue;
+                    };
+                    let Some((32, k)) = self.int_k(kb) else { continue };
+                    if m >= 32 || k >= 32 || k < m {
+                        continue;
+                    }
+                    if m == 0 {
+                        repl[id as usize] = Some(a);
+                        changed = true;
+                        continue;
+                    }
+                    let mask = !((1u32 << (m as u32)) - 1);
+                    let mk = self.i32(mask);
+                    if k == m {
+                        // `(x >> m) << m` is `x` with its low `m` bits cleared.
+                        self.insts[id as usize].op = Op::Bin(Bin::And, x, mk);
+                        changed = true;
+                    } else if uses[li as usize] == 1 {
+                        // The inner shift feeds only this shl: retarget it to
+                        // the net shift and keep the mask the shl moved in.
+                        let nm = self.i32((k - m) as u32);
+                        self.insts[li as usize].op = Op::Bin(Bin::LShr, x, nm);
+                        self.insts[id as usize].op = Op::Bin(Bin::And, V::Inst(li), mk);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if repl.iter().any(Option::is_some) {
+            self.apply_replacement(&repl);
+        }
+        changed
+    }
+
+    /// Rewrites every read of a replaced value, in phis, bodies and branch
+    /// conditions, to the value it names.
+    fn apply_replacement(&mut self, repl: &[Option<V>]) {
+        for b in 0..self.blocks.len() {
+            let phis = self.blocks[b].phis.clone();
+            for p in phis {
+                map_operands(&mut self.insts[p as usize].op, |v| resolve(repl, v));
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            for &id in &body {
+                map_operands(&mut self.insts[id as usize].op, |v| resolve(repl, v));
+            }
+            self.blocks[b].body = body;
+            if let Some(Term::CondBr(c, _, _)) = &mut self.blocks[b].term {
+                *c = resolve(repl, *c);
+            }
+        }
+    }
+
+    /// [`OPT_V3_BITCAST_AND_SELECT_DIET`] (`0x100`): a `dx.op.rawBufferLoad`
+    /// whose every lane is read only to be bitcast to the other 32-bit type is
+    /// that type's load. `rawBufferLoad.i32` returns the exact 32 bits
+    /// `bitcast(rawBufferLoad.f32)` gives (and back), NaN payloads and `-0.0`
+    /// included, so the bitcasts and the float type of the loads go.
+    fn fold_typed_raw_loads(&mut self) -> bool {
+        if !crate::emit::opt_v3_bit(crate::emit::OPT_V3_BITCAST_AND_SELECT_DIET) {
+            return false;
+        }
+        let mut cands: Vec<(u32, bool)> = Vec::new();
+        let mut index: FxHashMap<u32, usize> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { continue };
+                let name = self.funcs[*f as usize].name.as_str();
+                let f32_load = name == "dx.op.rawBufferLoad.f32";
+                if !f32_load && name != "dx.op.rawBufferLoad.i32" {
+                    continue;
+                }
+                if args.len() != 6 || self.int_k(args[0]) != Some((32, 139)) {
+                    continue;
+                }
+                index.insert(id, cands.len());
+                cands.push((id, f32_load));
+            }
+        }
+        if cands.is_empty() {
+            return false;
+        }
+
+        // Every user of every candidate load.
+        let mut load_users: Vec<Vec<u32>> = vec![Vec::new(); cands.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && let Some(&c) = index.get(&src)
+                    {
+                        load_users[c].push(p);
+                    }
+                });
+            }
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && let Some(&c) = index.get(&src)
+                    {
+                        load_users[c].push(id);
+                    }
+                });
+            }
+        }
+
+        // The extracts that read each load; anything else is not foldable.
+        let mut parts: Vec<Option<Vec<u32>>> = vec![None; cands.len()];
+        let mut extract_of: FxHashMap<u32, u32> = FxHashMap::default();
+        for (c, &(load, f32_load)) in cands.iter().enumerate() {
+            if load_users[c].is_empty() {
+                continue;
+            }
+            let mut extracts = Vec::with_capacity(load_users[c].len());
+            let mut ok = true;
+            for &u in &load_users[c] {
+                let Op::Extract(V::Inst(base), _) = self.insts[u as usize].op else {
+                    ok = false;
+                    break;
+                };
+                if base != load {
+                    ok = false;
+                    break;
+                }
+                let lane_ty = self.insts[u as usize].ty;
+                if matches!(self.types[lane_ty.0 as usize], TypeDef::Float) != f32_load {
+                    ok = false;
+                    break;
+                }
+                extracts.push(u);
+            }
+            if ok {
+                for &u in &extracts {
+                    extract_of.insert(u, load);
+                }
+                parts[c] = Some(extracts);
+            }
+        }
+        if parts.iter().all(Option::is_none) {
+            return false;
+        }
+
+        // Every user of those extracts: each must be a bitcast to the other type.
+        let mut extract_users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && extract_of.contains_key(&src)
+                    {
+                        extract_users.entry(src).or_default().push(p);
+                    }
+                });
+            }
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && extract_of.contains_key(&src)
+                    {
+                        extract_users.entry(src).or_default().push(id);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term
+                && extract_of.contains_key(&c)
+            {
+                extract_users.entry(c).or_default().push(u32::MAX);
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        for (c, &(load, f32_load)) in cands.iter().enumerate() {
+            let Some(extracts) = parts[c].as_ref() else { continue };
+            if extracts.is_empty() {
+                continue;
+            }
+            let target_ok = |m: &Module, ty: Ty| -> bool {
+                if f32_load {
+                    m.int_bits(ty) == Some(32)
+                } else {
+                    matches!(m.types[ty.0 as usize], TypeDef::Float)
+                }
+            };
+            let mut ok = true;
+            for &u in extracts {
+                let Some(users) = extract_users.get(&u) else {
+                    ok = false;
+                    break;
+                };
+                if users.is_empty() {
+                    ok = false;
+                    break;
+                }
+                for &b in users {
+                    let bitcast = b != u32::MAX
+                        && matches!(
+                            &self.insts[b as usize].op,
+                            Op::Cast(Cast::Bitcast, V::Inst(src))
+                                if *src == u && target_ok(self, self.insts[b as usize].ty)
+                        );
+                    if !bitcast {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let Some((f, res_ty, lane_ty)) = self.typed_raw_load_variant(f32_load) else {
+                continue;
+            };
+            let V::Func(fid) = f else { continue };
+            let Op::Call(_, args) = self.insts[load as usize].op.clone() else { continue };
+            self.insts[load as usize].op = Op::Call(fid, args);
+            self.insts[load as usize].ty = res_ty;
+            for &u in extracts {
+                self.insts[u as usize].ty = lane_ty;
+                if let Some(users) = extract_users.get(&u) {
+                    for &b in users {
+                        repl[b as usize] = Some(V::Inst(u));
+                    }
+                }
+            }
+            changed = true;
+        }
+        if changed && repl.iter().any(Option::is_some) {
+            self.apply_replacement(&repl);
+        }
+        changed
+    }
+
+    /// The `dx.op.rawBufferLoad` function and result struct of the other
+    /// 32-bit type. `None` if a function of that name already has another
+    /// signature (the load is then left as it is).
+    fn typed_raw_load_variant(&mut self, from_f32: bool) -> Option<(V, Ty, Ty)> {
+        let (src_name, target_name) = if from_f32 {
+            ("dx.op.rawBufferLoad.f32", "dx.op.rawBufferLoad.i32")
+        } else {
+            ("dx.op.rawBufferLoad.i32", "dx.op.rawBufferLoad.f32")
+        };
+        let src = *self.func_ids.get(src_name)?;
+        let TypeDef::Func(_, params) = self.types[self.funcs[src as usize].ty.0 as usize].clone() else {
+            return None;
+        };
+        let (lane_ty, res_ty) = if from_f32 {
+            let lane = self.int(32);
+            let res = self.named_struct("dx.types.ResRet.i32", vec![lane; 5]);
+            (lane, res)
+        } else {
+            let lane = self.float();
+            let i32t = self.int(32);
+            let res = self.named_struct("dx.types.ResRet.f32", vec![lane, lane, lane, lane, i32t]);
+            (lane, res)
+        };
+        let fty = self.func_ty(res_ty, params);
+        if let Some(&id) = self.func_ids.get(target_name) {
+            if self.funcs[id as usize].ty != fty {
+                return None;
+            }
+            return Some((V::Func(id), res_ty, lane_ty));
+        }
+        self.ptr(fty);
+        let f = self.function(target_name, fty, Some(Attr::ReadOnly), false);
+        Some((f, res_ty, lane_ty))
     }
 
     /// Coalesces consecutive scalar `dx.op.rawBufferLoad.{f32,i32}` (`mask=1`,
@@ -5420,5 +5802,345 @@ mod opt_v2_tests {
             })
             .collect();
         assert_eq!(masks, vec![15], "four slots of one table row read as one load");
+    }
+
+    /// `OPT_V3_DEDUP_HEAP_HANDLES` (`0x40`): identical
+    /// `createHandleFromHeap`/`annotateHandle` pairs in sibling branches are
+    /// hoisted to their lowest common dominator, and same-block duplicates
+    /// collapse to one pair.
+    fn two_branch_handles(nonuniform: [bool; 2], props: [(u32, u32); 2]) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let low_bit = s.m.bin(b, Bin::And, tid, one);
+        let cond = s.m.cmp(b, pred::NE, low_bit, zero);
+        let idx = s.m.i32(5);
+        let (bt, be, bj) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        s.m.terminate(b, Term::CondBr(cond, bt, be));
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let mut vals = [zero; 2];
+        for (i, blk) in [bt, be].into_iter().enumerate() {
+            let h = s.heap_handle(blk, idx, false, nonuniform[i], props[i]);
+            let ld = s.op(blk, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, u, m1, al4]);
+            let f = s.m.extract(blk, ld, 0);
+            vals[i] = s.m.cast(blk, Cast::Bitcast, f, s.t.i32);
+            s.m.terminate(blk, Term::Br(bj));
+        }
+        let p = s.m.phi(bj, s.t.i32);
+        s.m.set_phi(p, vec![(vals[0], bt), (vals[1], be)]);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        s.op(bj, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, p, u, u, u, m1, al4]);
+        s.m.terminate(bj, Term::Ret);
+        s
+    }
+
+    fn handle_counts(s: &mut Shader) -> (usize, usize) {
+        s.m.optimise(ALL);
+        let heap = count_calls(&s.m, "dx.op.createHandleFromHeap");
+        let annotates = count_calls(&s.m, "dx.op.annotateHandle")
+            .into_iter()
+            .filter(|&id| {
+                matches!(
+                    &s.m.insts[id as usize].op,
+                    Op::Call(_, args) if matches!(args[1], V::Inst(h) if heap.contains(&h))
+                )
+            })
+            .count();
+        (heap.len(), annotates)
+    }
+
+    #[test]
+    fn heap_handles_dedup_across_sibling_branches() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let mut s = two_branch_handles([false, false], [(11, 0), (11, 0)]);
+        assert_eq!(handle_counts(&mut s), (1, 1), "one dominated pair suffices for both branches");
+        #[cfg(windows)]
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut val) = Validator::load(Some(&path))
+            && let Err(err) = val.validate(&mut s.finish())
+        {
+            panic!("dxil.dll rejected the hoisted handle: {err}");
+        }
+    }
+
+    #[test]
+    fn heap_handles_dedup_in_one_block() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let idx = s.m.i32(5);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let h1 = s.heap_handle(b, idx, false, false, (11, 0));
+        let h2 = s.heap_handle(b, idx, false, false, (11, 0));
+        let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h1, zero, u, m1, al4]);
+        let l2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, zero, u, m1, al4]);
+        let v1 = s.m.extract(b, l1, 0);
+        let v2 = s.m.extract(b, l2, 0);
+        let v = s.m.bin(b, Bin::Add, v1, v2);
+        let bits = s.m.cast(b, Cast::Bitcast, v, s.t.i32);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, bits, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        assert_eq!(handle_counts(&mut s), (1, 1));
+    }
+
+    #[test]
+    fn heap_handles_never_merge_a_different_non_uniform_flag_or_properties() {
+        let _g = OptGuard::set_v3(true, false, true);
+        // Same slot and properties, different `nonUniformIndex`: never merged.
+        let mut s = two_branch_handles([false, true], [(11, 0), (11, 0)]);
+        assert_eq!(handle_counts(&mut s), (2, 2), "non-uniform and uniform handles stay apart");
+        // Same slot and flag, different properties: one create, two annotations.
+        let mut s = two_branch_handles([false, false], [(11, 0), (11, 0x2000)]);
+        assert_eq!(handle_counts(&mut s), (1, 2), "different properties keep their own annotation");
+    }
+
+    fn umin_count(m: &Module) -> usize {
+        count_calls(m, "dx.op.binary.i32")
+            .into_iter()
+            .filter(|&id| matches!(&m.insts[id as usize].op, Op::Call(_, args) if m.int_k(args[0]) == Some((32, 40))))
+            .count()
+    }
+
+    /// `OPT_V3_CLAMP_AND_VEC_LOADS` (`0x80`): commutative `add(const, bounded)`,
+    /// `select(cond, bounded, 0)`, `and(x, mask <= bound)` and `lshr(x, k)`
+    /// are proven below `0x7fff_ffc0`, so their `UMin` clamp goes; an offset
+    /// that is not proven keeps its clamp.
+    #[test]
+    fn clamp_and_vec_loads_elide_only_proven_bounded_umins() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        s.note_reach_bounded(tid);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let h = s.root_srv_handle(1);
+        let twenty = s.m.i32(20);
+        let commutative = s.m.bin(b, Bin::Add, twenty, tid);
+        let low_bit = s.m.bin(b, Bin::And, tid, one);
+        let cond = s.m.cmp(b, pred::NE, low_bit, zero);
+        let chosen = s.m.select(b, cond, tid, zero);
+        let mask = s.m.i32(0xFFFC);
+        let masked = s.m.bin(b, Bin::And, tid, mask);
+        let shifted = s.m.bin(b, Bin::LShr, tid, one);
+        let far_add = s.m.i32(0x10_0000);
+        let far = s.m.bin(b, Bin::Add, tid, far_add);
+        let mut sum = zero;
+        for off in [commutative, chosen, masked, shifted, far] {
+            let ld = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off, u, m1, al4]);
+            let lane = s.m.extract(b, ld, 0);
+            sum = s.m.bin(b, Bin::Add, sum, lane);
+        }
+        let bits = s.m.cast(b, Cast::Bitcast, sum, s.t.i32);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, bits, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        assert_eq!(umin_count(&s.m), 1, "only the offset past the reach keeps its clamp");
+    }
+
+    /// `OPT_V3_CLAMP_AND_VEC_LOADS` (`0x80`): adjacent `.f32` and `.i32` loads
+    /// of one view coalesce into one vector load (a bitcast on the lane whose
+    /// type differs), but never across a store, a barrier or a gap.
+    #[test]
+    fn mixed_f32_i32_loads_coalesce_only_in_one_store_free_run() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let eight = s.m.i32(8);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+
+        // Positive: `.f32` at 0 and `.i32` at 4 on one view -> one `.f32` mask=3.
+        let h = s.root_srv_handle(1);
+        let lf = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, u, m1, al4]);
+        let vf = s.m.extract(b, lf, 0);
+        let li = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h, four, u, m1, al4]);
+        let vi = s.m.extract(b, li, 0);
+        // Keep a float consumer so the typed-load fold stays out of this one.
+        let fsum = s.m.bin(b, Bin::Add, vf, vf);
+        let fbits = s.m.cast(b, Cast::Bitcast, fsum, s.t.i32);
+
+        // Negative: the same pair across a rawBufferStore.
+        let h2 = s.root_srv_handle(2);
+        let l2f = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, zero, u, m1, al4]);
+        let v2f = s.m.extract(b, l2f, 0);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, four, u, vi, u, u, u, m1, al4]);
+        let l2i = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h2, four, u, m1, al4]);
+        let v2i = s.m.extract(b, l2i, 0);
+
+        // Negative: the same pair across a barrier.
+        let h3 = s.root_srv_handle(3);
+        let l3f = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h3, zero, u, m1, al4]);
+        let v3f = s.m.extract(b, l3f, 0);
+        let mode = s.m.i32(3);
+        s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let l3i = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h3, four, u, m1, al4]);
+        let v3i = s.m.extract(b, l3i, 0);
+
+        // Negative: a non-contiguous gap (0 and 8).
+        let h4 = s.root_srv_handle(4);
+        let l4f = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h4, zero, u, m1, al4]);
+        let v4f = s.m.extract(b, l4f, 0);
+        let l4i = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h4, eight, u, m1, al4]);
+        let v4i = s.m.extract(b, l4i, 0);
+
+        let mut total = fbits;
+        for v in [vi, s.m.cast(b, Cast::Bitcast, v2f, s.t.i32), v2i] {
+            total = s.m.bin(b, Bin::Add, total, v);
+        }
+        for v in [s.m.cast(b, Cast::Bitcast, v3f, s.t.i32), v3i] {
+            total = s.m.bin(b, Bin::Add, total, v);
+        }
+        for v in [s.m.cast(b, Cast::Bitcast, v4f, s.t.i32), v4i] {
+            total = s.m.bin(b, Bin::Add, total, v);
+        }
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, total, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        let masks = |name: &str, handle: V| -> Vec<u64> {
+            count_calls(&s.m, name)
+                .into_iter()
+                .filter_map(|id| match &s.m.insts[id as usize].op {
+                    Op::Call(_, args) if args[1] == handle => s.m.int_k(args[4]).map(|(_, k)| k),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(masks("dx.op.rawBufferLoad.f32", h), vec![3], "the mixed pair is one vector load");
+        assert!(masks("dx.op.rawBufferLoad.i32", h).is_empty(), "no separate i32 load is left");
+        assert!(masks("dx.op.rawBufferLoad.f32", h2).is_empty(), "the store-split pair is typed");
+        assert_eq!(masks("dx.op.rawBufferLoad.i32", h2), vec![1, 1], "a store splits the run");
+        assert!(masks("dx.op.rawBufferLoad.f32", h3).is_empty(), "the barrier-split pair is typed");
+        assert_eq!(masks("dx.op.rawBufferLoad.i32", h3), vec![1, 1], "a barrier splits the run");
+        assert!(masks("dx.op.rawBufferLoad.f32", h4).is_empty(), "the gapped pair is typed");
+        assert_eq!(masks("dx.op.rawBufferLoad.i32", h4), vec![1, 1], "a gap is never read past");
+
+        #[cfg(windows)]
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut val) = Validator::load(Some(&path))
+            && let Err(err) = val.validate(&mut s.finish())
+        {
+            panic!("dxil.dll rejected the mixed vector load: {err}");
+        }
+    }
+
+    /// `OPT_V3_BITCAST_AND_SELECT_DIET` (`0x100`), with `LARP_SHADER_OPT_V2`
+    /// off so every fold is the new pass's: a load read only through
+    /// `bitcast float to i32` becomes `.i32` (and its bitcasts go), a load
+    /// with a float consumer stays `.f32`, `shl(lshr(x, k), m)` (`k >= m`)
+    /// becomes one `lshr` and an `and`, and the redundant selects collapse.
+    #[test]
+    fn bitcast_and_select_diet_folds_typed_loads_shifts_and_selects() {
+        let _g = OptGuard::set_v3(false, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let low_bit = s.m.bin(b, Bin::And, tid, one);
+        let cond = s.m.cmp(b, pred::NE, low_bit, zero);
+
+        // Folded: every consumer of the load is a bitcast float -> i32.
+        let h = s.root_srv_handle(1);
+        let ld = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, u, m1, al4]);
+        let f = s.m.extract(b, ld, 0);
+        let bits = s.m.cast(b, Cast::Bitcast, f, s.t.i32);
+
+        // Kept: one consumer reads the lane as a float.
+        let h2 = s.root_srv_handle(2);
+        let ld2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, zero, u, m1, al4]);
+        let f2 = s.m.extract(b, ld2, 0);
+        let f2bits = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+        let f2sum = s.m.bin(b, Bin::Add, f2, f2);
+
+        // shl(lshr(tid, 5), 2) -> and(lshr(tid, 3), ~3).
+        let five = s.m.i32(5);
+        let two = s.m.i32(2);
+        let shr = s.m.bin(b, Bin::LShr, tid, five);
+        let back = s.m.bin(b, Bin::Shl, shr, two);
+
+        // select(c, select(c, a, b), d) -> select(c, a, d).
+        let (ka, kb, kd) = (s.m.i32(0x11), s.m.i32(0x22), s.m.i32(0x33));
+        let inner = s.m.select(b, cond, ka, kb);
+        let outer = s.m.select(b, cond, inner, kd);
+
+        // bitcast(select(c, bitcast(f1), bitcast(f2))) -> select(c, f1, f2).
+        let tidf = s.m.cast(b, Cast::Bitcast, tid, s.t.f32);
+        let fa = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[tidf]);
+        let fb = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[tidf]);
+        let ia = s.m.cast(b, Cast::Bitcast, fa, s.t.i32);
+        let ib = s.m.cast(b, Cast::Bitcast, fb, s.t.i32);
+        let seli = s.m.select(b, cond, ia, ib);
+        let selected_f = s.m.cast(b, Cast::Bitcast, seli, s.t.f32);
+        let selected_bits = s.m.cast(b, Cast::Bitcast, selected_f, s.t.i32);
+
+        let mut total = s.m.bin(b, Bin::Add, bits, back);
+        for v in [f2bits, s.m.cast(b, Cast::Bitcast, f2sum, s.t.i32), outer, selected_bits] {
+            total = s.m.bin(b, Bin::Add, total, v);
+        }
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, total, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        assert_eq!(count_calls(&s.m, "dx.op.rawBufferLoad.i32").len(), 1, "the bitcast-only load became .i32");
+        assert_eq!(count_calls(&s.m, "dx.op.rawBufferLoad.f32").len(), 1, "the float consumer keeps .f32");
+
+        let mut shifts = Vec::new();
+        let mut shls = 0;
+        let mut selects = 0;
+        for &id in &s.m.blocks[b].body {
+            match s.m.insts[id as usize].op {
+                Op::Bin(Bin::LShr, _, k) => {
+                    if let Some((_, v)) = s.m.int_k(k) {
+                        shifts.push(v);
+                    }
+                }
+                Op::Bin(Bin::Shl, ..) => shls += 1,
+                Op::Select(..) => selects += 1,
+                _ => {}
+            }
+        }
+        assert!(shls == 0, "the shift pair is one shift and a mask");
+        assert!(shifts.contains(&3), "the net shift is k - m, got {shifts:?}");
+        assert_eq!(selects, 2, "the nested select and the bitcast(select) both collapse");
+
+        #[cfg(windows)]
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut val) = Validator::load(Some(&path))
+            && let Err(err) = val.validate(&mut s.finish())
+        {
+            panic!("dxil.dll rejected the diet's module: {err}");
+        }
     }
 }
