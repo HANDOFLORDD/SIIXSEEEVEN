@@ -10191,7 +10191,9 @@ impl<'a> Lower<'a> {
         // The host wrote the word's byte offset below `CONSTANTS_REACH`, and
         // zero otherwise: the offset's own constant adds need no clamp
         // (`OPT_V3_TRUST_HEAP_CBV_REACH`).
-        if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH) {
+        if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH)
+            || super::opt_v3_bit(super::OPT_V3_CLAMP_AND_VEC_LOADS)
+        {
             self.s.note_reach_bounded(at);
         }
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
@@ -10539,7 +10541,9 @@ impl<'a> Lower<'a> {
             let packed = self.s.m.bin(c, Bin::LShr, index, k27);
             let packed = self.s.m.bin(c, Bin::And, packed, k12);
             let shift = self.s.m.select(c, in_heap, offset, packed);
-            if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH) {
+            if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH)
+                || super::opt_v3_bit(super::OPT_V3_CLAMP_AND_VEC_LOADS)
+            {
                 self.s.note_reach_bounded(shift);
             }
             return shift;
@@ -10547,7 +10551,9 @@ impl<'a> Lower<'a> {
         let (in_heap, slot, offset) = self.in_heap(index);
         let shift = self.shift_at(slot);
         let at = self.s.m.select(self.cur, in_heap, offset, shift);
-        if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH) {
+        if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH)
+            || super::opt_v3_bit(super::OPT_V3_CLAMP_AND_VEC_LOADS)
+        {
             self.s.note_reach_bounded(at);
         }
         at

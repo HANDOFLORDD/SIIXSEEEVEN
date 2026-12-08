@@ -531,8 +531,12 @@ impl Shader {
                     && self.m.type_of(args[at]) == i32t
                     && !self.m.const_i32(args[at]).is_some_and(|k| k <= most)
                     && !(most == 0x7fff_ffc0
-                        && super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH)
-                        && self.within_buffer_bound(args[at]))
+                        && ((super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH)
+                            && self.within_buffer_bound(args[at]))
+                            || (super::opt_v3_bit(super::OPT_V3_CLAMP_AND_VEC_LOADS)
+                                && self
+                                    .max_u32_offset(args[at], 8)
+                                    .is_some_and(|m| m <= u64::from(most)))))
                 {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
@@ -792,6 +796,81 @@ impl Shader {
             added(shader, base, depth - 1)?.checked_add(constant)
         }
         added(self, v, 4).is_some_and(|bytes| bytes <= SLACK)
+    }
+
+    /// Mathematically proven unsigned 32-bit upper bound for byte offset `v`
+    /// (`OPT_V3_CLAMP_AND_VEC_LOADS`, `0x80`). Every arithmetic step verifies
+    /// zero 32-bit unsigned wrap (rejecting any intermediate `> 0x7fff_ffc0`).
+    fn max_u32_offset(&self, v: V, depth: u32) -> Option<u64> {
+        use super::bitcode::{Bin, Op};
+        const BOUND: u64 = 0x7fff_ffc0;
+        if self.m.type_of(v) != self.t.i32 {
+            return None;
+        }
+        if let Some(k) = self.m.const_i32(v) {
+            let k = u64::from(k);
+            return (k <= BOUND).then_some(k);
+        }
+        if self.reach_bounded.contains(&v) {
+            return Some(CONSTANTS_REACH);
+        }
+        if depth == 0 {
+            return None;
+        }
+        if let Some((a, b)) = self.m.dx_umin_args(v) {
+            let ma = self.max_u32_offset(a, depth - 1);
+            let mb = self.max_u32_offset(b, depth - 1);
+            return match (ma, mb) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            };
+        }
+        match *self.m.inst_op(v)? {
+            Op::Bin(Bin::Add, a, b) | Op::Bin(Bin::Or, a, b) => {
+                // Both `a + b` and `a | b` are bounded above by `ma + mb` with
+                // zero 32-bit unsigned wrap whenever `ma + mb <= BOUND`.
+                let ma = self.max_u32_offset(a, depth - 1)?;
+                let mb = self.max_u32_offset(b, depth - 1)?;
+                let sum = ma.checked_add(mb)?;
+                (sum <= BOUND).then_some(sum)
+            }
+            Op::Bin(Bin::And, a, b) => {
+                let ma = self.m.const_i32(a).map(u64::from).or_else(|| self.max_u32_offset(a, depth - 1));
+                let mb = self.m.const_i32(b).map(u64::from).or_else(|| self.max_u32_offset(b, depth - 1));
+                let upper = match (ma, mb) {
+                    (Some(x), Some(y)) => x.min(y),
+                    (Some(x), None) | (None, Some(x)) => x,
+                    (None, None) => return None,
+                };
+                (upper <= BOUND).then_some(upper)
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let s = self.m.const_i32(b)?;
+                if s >= 32 {
+                    return None;
+                }
+                let ma = self.max_u32_offset(a, depth - 1).unwrap_or(u64::from(u32::MAX));
+                let shifted = ma >> s;
+                (shifted <= BOUND).then_some(shifted)
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                let s = self.m.const_i32(b)?;
+                if s >= 32 {
+                    return None;
+                }
+                let ma = self.max_u32_offset(a, depth - 1)?;
+                let shifted = ma.checked_shl(s)?;
+                (shifted <= BOUND).then_some(shifted)
+            }
+            Op::Select(_, t, f) => {
+                let mt = self.max_u32_offset(t, depth - 1)?;
+                let mf = self.max_u32_offset(f, depth - 1)?;
+                let upper = mt.max(mf);
+                (upper <= BOUND).then_some(upper)
+            }
+            _ => None,
+        }
     }
 
     /// The dwords of a table's list from the slot whose byte address begins

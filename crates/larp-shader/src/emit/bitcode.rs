@@ -223,7 +223,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Bin(Bin, V, V),
     /// A binary operation with LLVM fast-math flags (`0x10`: `AllowReciprocal`).
     BinFast(Bin, V, V, u8),
@@ -728,6 +728,25 @@ impl Module {
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
+    }
+    /// The instruction operation behind `v`, if `v` is an instruction.
+    pub(crate) fn inst_op(&self, v: V) -> Option<&Op> {
+        let V::Inst(i) = v else { return None };
+        Some(&self.insts.get(i as usize)?.op)
+    }
+    /// If `v` is `dx.op.binary.i32(40, a, b)` (`UMin(a, b)`), returns `(a, b)`.
+    pub(crate) fn dx_umin_args(&self, v: V) -> Option<(V, V)> {
+        let Op::Call(f, args) = self.inst_op(v)? else {
+            return None;
+        };
+        if args.len() == 3
+            && self.funcs.get(*f as usize)?.name == "dx.op.binary.i32"
+            && self.const_i32(args[0]) == Some(40)
+        {
+            Some((args[1], args[2]))
+        } else {
+            None
+        }
     }
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
         let ty = match &self.types[self.type_of(agg).0 as usize] {

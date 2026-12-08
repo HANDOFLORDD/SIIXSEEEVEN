@@ -2873,11 +2873,13 @@ impl Module {
             pos: usize,
             off: V,
             const_off: u32,
+            is_f32: bool,
         }
 
         let mut changed = false;
         let mut removed = vec![false; self.insts.len()];
         let reuse = crate::emit::opt_v3_bit(crate::emit::OPT_V3_COALESCE_T252_AND_OVERLAP);
+        let mixed_vec = crate::emit::opt_v3_bit(crate::emit::OPT_V3_CLAMP_AND_VEC_LOADS);
 
         for (b, is_reached) in reached.iter().enumerate() {
             if !*is_reached || self.blocks[b].body.is_empty() {
@@ -2890,9 +2892,12 @@ impl Module {
             }
 
             let mut groups: HashMap<(u32, V, Option<V>, Option<V>), Vec<Cand>> = HashMap::new();
+            let mut inserts_after: HashMap<u32, Vec<u32>> = HashMap::new();
 
             let flush_segment = |module: &mut Module,
                                  groups: &mut HashMap<(u32, V, Option<V>, Option<V>), Vec<Cand>>,
+                                 extract0_uses: &mut [Vec<u32>],
+                                 inserts_after: &mut HashMap<u32, Vec<u32>>,
                                  pos_in_block: &HashMap<u32, usize>,
                                  removed: &mut [bool],
                                  changed: &mut bool| {
@@ -2900,28 +2905,65 @@ impl Module {
                 drained.sort_by_key(|(_, cands)| {
                     cands.iter().map(|c| c.pos).min().unwrap_or(usize::MAX)
                 });
+                let redirect_uses = |module: &mut Module,
+                                     extract0_uses: &mut [Vec<u32>],
+                                     inserts_after: &mut HashMap<u32, Vec<u32>>,
+                                     old_id: u32,
+                                     old_is_f32: bool,
+                                     keep_id: u32,
+                                     keep_is_f32: bool,
+                                     lane: u32| {
+                    let uses = std::mem::take(&mut extract0_uses[old_id as usize]);
+                    if old_is_f32 == keep_is_f32 {
+                        for &ex in &uses {
+                            module.insts[ex as usize].op = Op::Extract(V::Inst(keep_id), lane);
+                        }
+                        if lane == 0 && old_id != keep_id {
+                            extract0_uses[keep_id as usize].extend(uses);
+                        }
+                    } else if !uses.is_empty() {
+                        let keep_lane_ty = if keep_is_f32 { module.float() } else { module.int(32) };
+                        let new_ex = module.insts.len() as u32;
+                        module.insts.push(Inst {
+                            ty: keep_lane_ty,
+                            op: Op::Extract(V::Inst(keep_id), lane),
+                            flags: 0,
+                        });
+                        inserts_after.entry(keep_id).or_default().push(new_ex);
+                        if lane == 0 && old_id != keep_id {
+                            extract0_uses[keep_id as usize].push(new_ex);
+                        }
+                        for &ex in &uses {
+                            module.insts[ex as usize].op = Op::Cast(Cast::Bitcast, V::Inst(new_ex));
+                        }
+                    }
+                };
                 for ((_, _, _, base), mut cands) in drained {
                     if cands.len() < 2 {
                         continue;
                     }
                     cands.sort_by_key(|c| (c.const_off, c.pos));
-                    if reuse {
-                        // `OPT_V3_COALESCE_T252_AND_OVERLAP`: two reads of the
-                        // same dword of the same view in one store-free
-                        // segment are one read (`v_mul` of a slot the console
-                        // read through four descriptor dwords of one slot, and
-                        // the like). The first read in the block stays; the
-                        // later one's uses take its dword.
+                    if reuse || mixed_vec {
+                        // `OPT_V3_COALESCE_T252_AND_OVERLAP` / `OPT_V3_CLAMP_AND_VEC_LOADS`:
+                        // two reads of the same dword of the same view in one store-free
+                        // segment are one read (bitcasting if `.f32` vs `.i32` differs).
                         let mut kept: Vec<Cand> = Vec::with_capacity(cands.len());
                         for cand in cands.drain(..) {
-                            let same = kept.last().filter(|p| p.const_off == cand.const_off).map(|p| p.id);
+                            let same = kept.last().filter(|p| p.const_off == cand.const_off).copied();
                             let Some(keep) = same else {
                                 kept.push(cand);
                                 continue;
                             };
-                            for &ex in &extract0_uses[cand.id as usize] {
-                                module.insts[ex as usize].op = Op::Extract(V::Inst(keep), 0);
-                            }
+                            redirect_uses(
+                                module,
+                                extract0_uses,
+                                inserts_after,
+                                cand.id,
+                                cand.is_f32,
+                                keep.id,
+                                keep.is_f32,
+                                0,
+                            );
                             removed[cand.id as usize] = true;
                             *changed = true;
                         }
@@ -2967,7 +3009,7 @@ impl Module {
                             if !no_wrap {
                                 continue;
                             }
-                            let earliest = cands[idx..idx + len]
+                            let earliest = *cands[idx..idx + len]
                                 .iter()
                                 .min_by_key(|c| c.pos)
                                 .expect("non-empty");
@@ -2984,13 +3026,19 @@ impl Module {
                                 args[4] = new_mask;
                             }
                             for m in 0..len {
-                                let old_id = cands[idx + m].id;
-                                for &ex in &extract0_uses[old_id as usize] {
-                                    module.insts[ex as usize].op =
-                                        Op::Extract(V::Inst(earliest_id), m as u32);
-                                }
-                                if old_id != earliest_id {
-                                    removed[old_id as usize] = true;
+                                let old = cands[idx + m];
+                                redirect_uses(
+                                    module,
+                                    extract0_uses,
+                                    inserts_after,
+                                    old.id,
+                                    old.is_f32,
+                                    earliest_id,
+                                    earliest.is_f32,
+                                    m as u32,
+                                );
+                                if old.id != earliest_id {
+                                    removed[old.id as usize] = true;
                                 }
                             }
                             *changed = true;
@@ -3015,7 +3063,15 @@ impl Module {
                             | WriteDomain::Lanes
                     );
                 if breaks {
-                    flush_segment(self, &mut groups, &pos_in_block, &mut removed, &mut changed);
+                    flush_segment(
+                        self,
+                        &mut groups,
+                        &mut extract0_uses,
+                        &mut inserts_after,
+                        &pos_in_block,
+                        &mut removed,
+                        &mut changed,
+                    );
                     continue;
                 }
                 let Op::Call(f, ref args) = self.insts[id as usize].op else {
@@ -3025,6 +3081,7 @@ impl Module {
                 if fname != "dx.op.rawBufferLoad.f32" && fname != "dx.op.rawBufferLoad.i32" {
                     continue;
                 }
+                let is_f32 = fname == "dx.op.rawBufferLoad.f32";
                 if args.len() != 6
                     || total_uses[id as usize] == 0
                     || total_uses[id as usize] as usize != extract0_uses[id as usize].len()
@@ -3110,18 +3167,42 @@ impl Module {
                 } else {
                     (Some(v), 0)
                 };
+                let group_f = if mixed_vec { 0u32 } else { f };
                 groups
-                    .entry((f, handle, shift, base))
+                    .entry((group_f, handle, shift, base))
                     .or_default()
                     .push(Cand {
                         id,
                         pos,
                         off,
                         const_off,
+                        is_f32,
                     });
             }
-            flush_segment(self, &mut groups, &pos_in_block, &mut removed, &mut changed);
-            self.blocks[b].body.retain(|&id| !removed[id as usize]);
+            flush_segment(
+                self,
+                &mut groups,
+                &mut extract0_uses,
+                &mut inserts_after,
+                &pos_in_block,
+                &mut removed,
+                &mut changed,
+            );
+            if inserts_after.is_empty() {
+                self.blocks[b].body.retain(|&id| !removed[id as usize]);
+            } else {
+                let old_body = std::mem::take(&mut self.blocks[b].body);
+                let mut new_body = Vec::with_capacity(old_body.len() + inserts_after.len());
+                for id in old_body {
+                    if !removed[id as usize] {
+                        new_body.push(id);
+                    }
+                    if let Some(extra) = inserts_after.remove(&id) {
+                        new_body.extend(extra);
+                    }
+                }
+                self.blocks[b].body = new_body;
+            }
         }
         changed
     }
