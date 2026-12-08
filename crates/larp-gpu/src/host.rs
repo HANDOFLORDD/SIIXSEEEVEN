@@ -7946,13 +7946,119 @@ impl Host {
             buffers: Vec<ID3D12Resource>,
         }
         impl MipRecorder {
-            /// Records `ops` onto `list`.
+            /// Records `ops` onto `list` — one barrier call per run of uploads
+            /// when [`crate::mips::batch_mip_barriers`] is on, one per op when
+            /// it is off.
             ///
             /// # SAFETY
             /// `list` is open on this thread's allocator; the textures and
             /// upload buffers the ops name are live, and so are the
             /// footprints and subresources inside them.
             unsafe fn record(&mut self, list: &ID3D12GraphicsCommandList, ops: &[Op]) {
+                if crate::mips::batch_mip_barriers() {
+                    // SAFETY: the caller's (see above).
+                    unsafe { self.record_batched(list, ops) };
+                } else {
+                    // SAFETY: the caller's (see above).
+                    unsafe { self.record_one_by_one(list, ops) };
+                }
+            }
+
+            /// One `ResourceBarrier` call for a run of uploads (and the shows
+            /// between them), then the run's copies; a copy keeps its own pair
+            /// of transitions and its copies, with the upload run before it
+            /// flushed first, so the recorded order is exactly the one-by-one
+            /// path's ([`crate::mips::mip_barrier_runs`]).
+            ///
+            /// # SAFETY
+            /// As [`MipRecorder::record`].
+            unsafe fn record_batched(&mut self, list: &ID3D12GraphicsCommandList, ops: &[Op]) {
+                // SAFETY: the caller's.
+                unsafe {
+                    type Upload<'a> = (usize, &'a ID3D12Resource, &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]);
+                    let copy: Vec<bool> = ops.iter().map(|op| matches!(op, Op::Copy { .. })).collect();
+                    let mut barriers = Vec::new();
+                    let mut pending: Vec<Upload<'_>> = Vec::new();
+                    for (start, end) in crate::mips::mip_barrier_runs(&copy) {
+                        if copy[start] {
+                            let Op::Copy { from, into, subresources } = &ops[start] else { continue };
+                            let (Some(f), Some(i)) = (
+                                find(&mut self.seen, &mut self.index, from),
+                                find(&mut self.seen, &mut self.index, into),
+                            ) else {
+                                continue;
+                            };
+                            move_to(&mut self.seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            move_to(&mut self.seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            let to_texture = self.seen[i].texture.clone();
+                            let from_texture = self.seen[f].texture.clone();
+                            for &(source, destination) in subresources {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&to_texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&from_texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                            continue;
+                        }
+                        // A run of uploads: every destination's transition
+                        // before the run's copies, in one call.
+                        for op in &ops[start..end] {
+                            match op {
+                                Op::Upload { into, buffer, copies } => {
+                                    self.buffers.push(buffer.clone());
+                                    let Some(i) = find(&mut self.seen, &mut self.index, into) else { continue };
+                                    move_to(&mut self.seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                    pending.push((i, buffer, copies));
+                                }
+                                Op::Shows { handle, hosted } => {
+                                    let _ = find(&mut self.seen, &mut self.index, hosted);
+                                    self.shows.push((*handle, hosted.clone()));
+                                }
+                                Op::Copy { .. } => unreachable!("a copy is a run of its own"),
+                            }
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(&barriers);
+                            barriers.clear();
+                        }
+                        for &(i, buffer, copies) in &pending {
+                            let texture = self.seen[i].texture.clone();
+                            for &(subresource, footprint) in copies {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(buffer),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                        }
+                        pending.clear();
+                    }
+                }
+            }
+
+            /// One barrier call per upload and per copy (the path before
+            /// [`crate::mips::batch_mip_barriers`], kept byte for byte for the
+            /// A/B).
+            ///
+            /// # SAFETY
+            /// As [`MipRecorder::record`].
+            unsafe fn record_one_by_one(&mut self, list: &ID3D12GraphicsCommandList, ops: &[Op]) {
                 // SAFETY: the caller's (see above): `list` is open here and the
                 // ops name live resources.
                 unsafe {
@@ -8103,11 +8209,23 @@ impl Host {
         }
         let MipRecorder { seen, shows, .. } = batch;
         drop(seen);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
+        if crate::mips::batch_mip_barriers() {
+            // One remake per handle and per slot: a texture shown twice in one
+            // drain made its slots again twice (and a slot shown for two
+            // handles twice over).
+            let handles: Vec<u64> = shows.iter().map(|&(handle, _)| handle).collect();
+            let slots = crate::mips::remake_slots(&handles, crate::texevents::slots_showing);
             crate::mips::remade(slots.len() as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+        } else {
+            for (handle, _) in shows {
+                let slots = crate::texevents::slots_showing(handle);
+                crate::mips::remade(slots.len() as u64);
+                for slot in slots {
+                    crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                }
             }
         }
         if let Some(started) = mips_started {

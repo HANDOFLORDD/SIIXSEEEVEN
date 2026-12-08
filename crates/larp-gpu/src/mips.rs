@@ -717,6 +717,69 @@ pub(crate) fn take_shows_only() -> Vec<Op> {
     queue.drain(..count).collect()
 }
 
+/// `LARP_BATCH_MIP_BARRIERS` (default on, `0`/`off`/`false`/`no` disables):
+/// whether `Host::mips_send` records a run of uploads behind **one**
+/// `ResourceBarrier` call and remakes each shown slot once, instead of one
+/// barrier call per upload and one remake per duplicate show.
+pub(crate) fn batch_mip_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_batch_mip_barriers(std::env::var("LARP_BATCH_MIP_BARRIERS").ok().as_deref()))
+}
+
+/// `1`/`on`/`true`/`yes`, unset and anything unreadable leave
+/// [`batch_mip_barriers`] on; only `0`/`off`/`false`/`no` turn it off.
+pub(crate) fn parse_batch_mip_barriers(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// The slots a drain remakes when [`batch_mip_barriers`] is on, each once:
+/// every distinct `handle`'s slots from `slots_of`, sorted and deduplicated
+/// (a texture shown twice in one drain, or two handles sharing a slot, made
+/// the same slot again twice).
+pub(crate) fn remake_slots(handles: &[u64], slots_of: impl Fn(u64) -> Vec<u64>) -> Vec<u64> {
+    let mut shown = handles.to_vec();
+    shown.sort_unstable();
+    shown.dedup();
+    let mut slots: Vec<u64> = Vec::new();
+    for handle in shown {
+        slots.extend(slots_of(handle));
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+/// How a record pass groups its ops when [`batch_mip_barriers`] is on, from
+/// `is_copy` (one flag per op): consecutive uploads and shows form one run,
+/// recorded behind a single barrier call; a copy is a run of its own (its two
+/// transitions and its copies are hazard-free on their own, and flushing the
+/// upload run before it keeps the recorded order exact).
+///
+/// The halves are `(first, end)`, in order, covering every op.
+pub(crate) fn mip_barrier_runs(is_copy: &[bool]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for (i, &copy) in is_copy.iter().enumerate() {
+        if !copy {
+            continue;
+        }
+        if start < i {
+            runs.push((start, i));
+        }
+        runs.push((i, i + 1));
+        start = i + 1;
+    }
+    if start < is_copy.len() {
+        runs.push((start, is_copy.len()));
+    }
+    runs
+}
+
 /// Bytes taken this frame, and the frame they were taken in: a frame is
 /// what a present begins, so a submission or seven of one frame share one
 /// budget, and a burst of changes spans frames instead of stalling one.
@@ -3077,8 +3140,9 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        WARMUP_PRESENTS, add_frame_us, drains_everything, first_change, leading_shows, parse_budget,
-        parse_mips_precreate, parse_time_budget_ms, remaining_us, within,
+        WARMUP_PRESENTS, add_frame_us, drains_everything, first_change, leading_shows, mip_barrier_runs,
+        parse_batch_mip_barriers, parse_budget, parse_mips_precreate, parse_time_budget_ms, remake_slots,
+        remaining_us, within,
     };
 
     /// One change: two ops that copy something, then the show that ends it.
@@ -3257,5 +3321,57 @@ mod budget_tests {
         // (the accounting follows the newest present: the older frame reads
         // as unspent, which is what a late present of it would start from)
         assert_eq!(remaining_us(frame, 8), 8000);
+    }
+
+    /// `LARP_BATCH_MIP_BARRIERS` is on unless it says otherwise.
+    #[test]
+    fn the_batched_barriers_are_on_unless_the_switch_says_no() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some(" true "), Some("2")] {
+            assert!(parse_batch_mip_barriers(on), "{on:?} leaves it on");
+        }
+        for off in ["0", "off", "FALSE", "no", " Off "] {
+            assert!(!parse_batch_mip_barriers(Some(off)), "{off:?} turns it off");
+        }
+    }
+
+    /// A run of five uploads is one barrier batch; a copy is its own run, so
+    /// upload-copy-upload records in exactly the order made.
+    #[test]
+    fn uploads_coalesce_into_one_run_and_each_copy_is_its_own() {
+        // (false: an upload or a show; true: a copy)
+        let five = [false, false, false, false, false];
+        assert_eq!(mip_barrier_runs(&five), [(0, 5)], "five uploads, one barrier call");
+        assert_eq!(mip_barrier_runs(&[false, true, false]), [(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(mip_barrier_runs(&[true, true]), [(0, 1), (1, 2)], "copies never coalesce");
+        // (shows ride with the upload run they follow)
+        assert_eq!(mip_barrier_runs(&[false, false, true, false]), [(0, 2), (2, 3), (3, 4)]);
+        assert_eq!(mip_barrier_runs(&[]), Vec::new());
+        // (every op is covered, in order, exactly once)
+        let runs = mip_barrier_runs(&[false, true, false, false, true]);
+        assert_eq!(runs, [(0, 1), (1, 2), (2, 4), (4, 5)]);
+        let mut next = 0;
+        for (start, end) in runs {
+            assert_eq!(start, next);
+            assert!(end > start);
+            next = end;
+        }
+        assert_eq!(next, 5);
+    }
+
+    /// The remake list of a drain: each handle once, each slot once, however
+    /// many shows name them.
+    #[test]
+    fn a_drains_remakes_are_each_slot_once() {
+        // (handle 7 and 9 share slot 300; handle 7 is shown twice)
+        let slots_of = |handle: u64| match handle {
+            7 => vec![100, 300],
+            8 => vec![200],
+            9 => vec![300, 400],
+            _ => Vec::new(),
+        };
+        assert_eq!(remake_slots(&[7, 7, 8, 9], slots_of), [100, 200, 300, 400]);
+        assert_eq!(remake_slots(&[], slots_of), Vec::new());
+        assert_eq!(remake_slots(&[1, 2], slots_of), Vec::new(), "a handle no slot shows");
+        assert_eq!(remake_slots(&[9, 9, 9], slots_of), [300, 400]);
     }
 }
