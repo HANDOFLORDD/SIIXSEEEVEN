@@ -411,6 +411,10 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`usize::MAX` if unreachable).
+    idom: Vec<usize>,
+    /// Reverse-postorder index per block (`usize::MAX` if unreachable).
+    number: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -552,6 +556,11 @@ impl Module {
             let rounds = if crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_SIMPLIFY) { 8 } else { 4 };
             for _ in 0..rounds {
                 let mut changed = self.merge(passes);
+                if passes & REUSE != 0
+                    && crate::emit::opt_v3_bit(crate::emit::OPT_V3_DEDUP_HEAP_HANDLES)
+                {
+                    changed |= self.dedup_heap_handles();
+                }
                 if passes & MERGE != 0 {
                     changed |= self.merge_blocks();
                 }
@@ -563,6 +572,11 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+            if passes & REUSE != 0
+                && crate::emit::opt_v3_bit(crate::emit::OPT_V3_DEDUP_HEAP_HANDLES)
+            {
+                self.dedup_heap_handles();
             }
             if passes & LOADS != 0 && crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_VEC_LOADS) && self.vectorize_raw_loads() {
                 self.merge(passes);
@@ -1339,6 +1353,8 @@ impl Module {
             order,
             children,
             preds,
+            idom,
+            number,
         }
     }
 
@@ -2659,6 +2675,146 @@ impl Module {
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// Dominator-tree CSE and LCA hoisting for identical `dx.op.createHandleFromHeap`
+    /// and `dx.op.annotateHandle` pairs (`OPT_V3_DEDUP_HEAP_HANDLES`, `0x40`).
+    ///
+    /// Deduplicates sibling-branch and dominated occurrences matching exact
+    /// `(func, args)` (including `is_sampler`, `nonUniformIndex`, and handle
+    /// properties) and hoists multi-use groups to the lowest common dominator of
+    /// their blocks, never hoisting above any operand's defining block.
+    fn dedup_heap_handles(&mut self) -> bool {
+        let mut changed = false;
+        changed |= self.dedup_pure_handle_call("dx.op.createHandleFromHeap");
+        changed |= self.dedup_pure_handle_call("dx.op.annotateHandle");
+        changed
+    }
+
+    fn dedup_pure_handle_call(&mut self, target_name: &str) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n_blocks = self.blocks.len();
+        let n_insts = self.insts.len();
+        let mut def_block = vec![usize::MAX; n_insts];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &self.blocks[b].body {
+                def_block[id as usize] = b;
+            }
+        }
+
+        let dominates = |anc: usize, mut node: usize| -> bool {
+            if anc == usize::MAX || node == usize::MAX {
+                return false;
+            }
+            while tree.number[node] > tree.number[anc] {
+                let next = tree.idom[node];
+                if next == node {
+                    return false;
+                }
+                node = next;
+            }
+            anc == node
+        };
+        let lca_pair = |mut x: usize, mut y: usize| -> usize {
+            while x != y {
+                while tree.number[x] > tree.number[y] {
+                    x = tree.idom[x];
+                }
+                while tree.number[y] > tree.number[x] {
+                    y = tree.idom[y];
+                }
+            }
+            x
+        };
+
+        let mut groups: FxHashMap<(u32, Vec<V>), Vec<(usize, usize, u32)>> = FxHashMap::default();
+        for &b in &tree.order {
+            for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                if let Op::Call(f, ref args) = self.insts[id as usize].op
+                    && self.funcs[f as usize].name == target_name
+                {
+                    groups.entry((f, args.clone())).or_default().push((b, pos, id));
+                }
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; n_insts];
+        let mut removed = vec![false; n_insts];
+        let mut hoist_into: Vec<Vec<u32>> = vec![Vec::new(); n_blocks];
+        let mut changed = false;
+
+        for ((_, args), occs) in groups {
+            if occs.len() < 2 {
+                continue;
+            }
+            let mut lca = occs[0].0;
+            for &(b, _, _) in &occs[1..] {
+                lca = lca_pair(lca, b);
+            }
+            // Never hoist above any operand's defining block (SSA dominance invariant).
+            let mut operands_ok = true;
+            for &a in &args {
+                if let V::Inst(oid) = a
+                    && !dominates(def_block[oid as usize], lca)
+                {
+                    operands_ok = false;
+                    break;
+                }
+            }
+            if !operands_ok {
+                continue;
+            }
+
+            if let Some(&(_, _, keep_id)) = occs.iter().filter(|&&(b, _, _)| b == lca).min_by_key(|&&(_, pos, _)| pos) {
+                for &(_, _, id) in &occs {
+                    if id != keep_id {
+                        repl[id as usize] = Some(V::Inst(keep_id));
+                        removed[id as usize] = true;
+                        changed = true;
+                    }
+                }
+            } else {
+                // Hoist the first occurrence to the end of `lca`'s body (strictly after
+                // all `phis` and `body` definitions in `lca`, and strictly before `lca.term`).
+                let keep_id = occs[0].2;
+                for &(_, _, id) in &occs {
+                    removed[id as usize] = true;
+                    if id != keep_id {
+                        repl[id as usize] = Some(V::Inst(keep_id));
+                    }
+                }
+                hoist_into[lca].push(keep_id);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
+            }
+            self.blocks[b].body.retain(|&id| !removed[id as usize]);
+            if !hoist_into[b].is_empty() {
+                hoist_into[b].sort_unstable();
+                self.blocks[b].body.extend_from_slice(&hoist_into[b]);
+            }
+            for &id in &self.blocks[b].body {
+                map_operands(&mut self.insts[id as usize].op, |v| resolve(&repl, v));
+            }
+            if let Some(Term::CondBr(c, _, _)) = &mut self.blocks[b].term {
+                *c = resolve(&repl, *c);
             }
         }
         true

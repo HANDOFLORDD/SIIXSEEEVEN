@@ -285,14 +285,14 @@ pub(crate) const OPT_V3_COALESCE_T252_AND_OVERLAP: u32 = 1 << 2; // 0x04
 pub(crate) const OPT_V3_SATURATE_CLEARS_RISKY: u32 = 1 << 3;   // 0x08
 pub(crate) const OPT_V3_TRUST_HEAP_CBV_REACH: u32 = 1 << 4;    // 0x10
 pub(crate) const OPT_V3_EXACT_MBCNT_LANE: u32 = 1 << 5;        // 0x20
+pub(crate) const OPT_V3_DEDUP_HEAP_HANDLES: u32 = 1 << 6;      // 0x40
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
-/// (The two Cycle 14 passes stay opt-in: `0x3F` names them.)
+/// (The Cycle 14/15 passes stay opt-in via `LARP_SHADER_OPT_V3_MASK`.)
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
 
-/// Every [`opt_v3`] pass a mask may name: the default set and the two
-/// opt-in Cycle 14 ones.
-pub(crate) const OPT_V3_MASKABLE: u32 = 0x3F;
+/// Every [`opt_v3`] pass a mask may name.
+pub(crate) const OPT_V3_MASKABLE: u32 = 0x7F;
 
 /// The [`opt_v3`] passes the run asks for: [`OPT_V3_ALL`] unless
 /// `LARP_SHADER_OPT_V3_MASK` (decimal or `0x` hex) narrows them.
