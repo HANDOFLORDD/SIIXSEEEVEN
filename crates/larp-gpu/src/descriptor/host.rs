@@ -1080,6 +1080,30 @@ impl HostHeap {
         Some(self.dynamic_base + first as u32)
     }
 
+    /// Where the `size` bytes at title address `address` lie in the heap view,
+    /// in units of 16 bytes, if `[address, address + size)` lies in the view's
+    /// `[start, end)` on 16 bytes: [`HostHeap::heap_view`]'s encoding, as a
+    /// function of its bounds.
+    ///
+    /// The end is `start + len` with `len <= CONSTANTS_REACH`
+    /// (`HostHeap::heap_view`), so every unit a table's word can name is below
+    /// that reach: `units * 16 < CONSTANTS_REACH`. The translation keeps every
+    /// byte offset of such a word below `CONSTANTS_REACH` and adds at most
+    /// `0x7fff_ffc0 - CONSTANTS_REACH = 0xffc0` bytes of its own to it, which is
+    /// the invariant `larp_shader`'s `OPT_V3_TRUST_HEAP_CBV_REACH` elides the
+    /// `UMin(off, 0x7fff_ffc0)` clamp with.
+    pub(crate) fn heap_view_units(address: u64, start: u64, end: u64, size: u32) -> Option<u32> {
+        if address < start || address + u64::from(size) > end || !(address - start).is_multiple_of(16) {
+            return None;
+        }
+        let units = (address - start) / 16;
+        debug_assert!(
+            units < larp_shader::emit::CONSTANTS_REACH / 16,
+            "a heap view word names bytes at or past CONSTANTS_REACH ({units} units)"
+        );
+        Some(units as u32)
+    }
+
     /// Where the `size` bytes at title address `address` (a table's
     /// constant view's constants, a buffer view's bytes) lie in the heap
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
@@ -1098,10 +1122,7 @@ impl HostHeap {
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within = |start: u64, end: u64| Self::heap_view_units(address, start, end, size);
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
@@ -4393,6 +4414,30 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every word a table's list can name lies below `CONSTANTS_REACH`
+    /// (`OPT_V3_TRUST_HEAP_CBV_REACH`): the heap view's end is its start plus
+    /// at most the reach, and an ask for the bytes at the last 16 of it is the
+    /// most a word can name - its unit's byte offset stays under the reach,
+    /// leaving the whole `0xffc0`-byte margin below the `0x7fff_ffc0` clamp.
+    #[test]
+    fn every_heap_view_word_names_bytes_below_the_reach() {
+        let reach = larp_shader::emit::CONSTANTS_REACH;
+        let start = 0x1_0000_0000;
+        let last = start + reach - 16;
+        let units = |address: u64, start: u64, end: u64, size: u32| HostHeap::heap_view_units(address, start, end, size);
+        assert_eq!(units(last, start, start + reach, 16), Some((reach / 16 - 1) as u32));
+        assert!(u64::from(units(last, start, start + reach, 16).unwrap()) * 16 < reach);
+        // (A view shorter than the reach shows fewer units, never more.)
+        assert_eq!(units(start + 64, start, start + 80, 16), Some(4));
+        // Off a 16-byte unit, past the view's end, or before its start: no word.
+        assert_eq!(units(start + 8, start, start + reach, 16), None);
+        assert_eq!(units(last + 8, start, start + reach, 16), None);
+        assert_eq!(units(start - 16, start, start + reach, 16), None);
+        assert_eq!(units(start, start, start, 16), None, "an empty view names none");
+        // The margin the translation's own constant offsets may use.
+        assert_eq!(0x7fff_ffc0u64 - reach, 0xffc0);
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the

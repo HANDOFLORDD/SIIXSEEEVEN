@@ -10018,6 +10018,12 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
+        // The host wrote the word's byte offset below `CONSTANTS_REACH`, and
+        // zero otherwise: the offset's own constant adds need no clamp
+        // (`OPT_V3_TRUST_HEAP_CBV_REACH`).
+        if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH) {
+            self.s.note_reach_bounded(at);
+        }
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
@@ -10060,7 +10066,13 @@ impl<'a> Lower<'a> {
     fn constants_dwords(&mut self, h: V, at: V, a: V, n: u32) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
-        let a = self.s.m.bin(c, Bin::And, a, whole);
+        // (A constant byte offset is taken down to a dword's start here, so
+        // `at + it` stays a base plus a constant and needs no clamp under
+        // `OPT_V3_TRUST_HEAP_CBV_REACH`.)
+        let a = match (super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH), self.s.m.const_i32(a)) {
+            (true, Some(k)) => self.s.m.i32(k & !3),
+            _ => self.s.m.bin(c, Bin::And, a, whole),
+        };
         let byte = self.s.m.bin(c, Bin::Add, at, a);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8((1u8 << n) - 1);
@@ -10356,11 +10368,19 @@ impl<'a> Lower<'a> {
             let k12 = self.s.m.i32(12);
             let packed = self.s.m.bin(c, Bin::LShr, index, k27);
             let packed = self.s.m.bin(c, Bin::And, packed, k12);
-            return self.s.m.select(c, in_heap, offset, packed);
+            let shift = self.s.m.select(c, in_heap, offset, packed);
+            if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH) {
+                self.s.note_reach_bounded(shift);
+            }
+            return shift;
         }
         let (in_heap, slot, offset) = self.in_heap(index);
         let shift = self.shift_at(slot);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        let at = self.s.m.select(self.cur, in_heap, offset, shift);
+        if super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH) {
+            self.s.note_reach_bounded(at);
+        }
+        at
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`

@@ -675,6 +675,17 @@ impl Module {
         }
     }
 
+    /// The operands of a plain binary instruction `v` is: `None` for a
+    /// constant, a cast, a call, a binary with fast-math flags, or anything
+    /// else with no two operands to read.
+    pub(crate) fn bin_op(&self, v: V) -> Option<(Bin, V, V)> {
+        let V::Inst(i) = v else { return None };
+        match &self.insts.get(i as usize)?.op {
+            Op::Bin(op, a, b) => Some((*op, *a, *b)),
+            _ => None,
+        }
+    }
+
     fn push_flags(&mut self, block: usize, ty: Ty, op: Op, flags: u8) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op, flags });

@@ -283,9 +283,14 @@ pub(crate) const OPT_V3_HOIST_HANDLES: u32 = 1 << 0;            // 0x01
 pub(crate) const OPT_V3_ELIDE_PROVEN_CLAMPS: u32 = 1 << 1;     // 0x02
 pub(crate) const OPT_V3_COALESCE_T252_AND_OVERLAP: u32 = 1 << 2; // 0x04
 pub(crate) const OPT_V3_SATURATE_CLEARS_RISKY: u32 = 1 << 3;   // 0x08
+pub(crate) const OPT_V3_TRUST_HEAP_CBV_REACH: u32 = 1 << 4;    // 0x10
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
+
+/// Every [`opt_v3`] pass a mask may name: the default set and the two
+/// opt-in Cycle 14 ones.
+pub(crate) const OPT_V3_MASKABLE: u32 = 0x3F;
 
 /// The [`opt_v3`] passes the run asks for: [`OPT_V3_ALL`] unless
 /// `LARP_SHADER_OPT_V3_MASK` (decimal or `0x` hex) narrows them.
@@ -304,7 +309,7 @@ pub fn opt_v3_mask() -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => s.parse::<u32>().ok(),
         };
-        parsed.unwrap_or(OPT_V3_ALL) & OPT_V3_ALL
+        parsed.unwrap_or(OPT_V3_ALL) & OPT_V3_MASKABLE
     })
 }
 

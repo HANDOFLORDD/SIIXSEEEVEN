@@ -336,6 +336,11 @@ pub(crate) struct Shader {
     /// within its view heap: the heap handle need not clamp them
     /// (`OPT_V3_ELIDE_PROVEN_CLAMPS`).
     listed_slots: Vec<V>,
+    /// Byte offsets (or slots) a host-verified table word bounds
+    /// (`OPT_V3_TRUST_HEAP_CBV_REACH`): every byte offset below a
+    /// `CONSTANTS_REACH` word, or such a value plus a constant, needs no
+    /// `UMin(off, 0x7fff_ffc0)` clamp.
+    reach_bounded: Vec<V>,
     /// A table's row dwords already lowered in a block, by block and the
     /// address they begin at (`OPT_V3_COALESCE_T252_AND_OVERLAP`).
     table_rows: Vec<(usize, V, V)>,
@@ -433,6 +438,7 @@ impl Shader {
             root_uavs: Vec::new(),
             sampler_handles: Vec::new(),
             listed_slots: Vec::new(),
+            reach_bounded: Vec::new(),
             table_rows: Vec::new(),
             table_addrs: Vec::new(),
             flags: 0,
@@ -524,6 +530,9 @@ impl Shader {
                 if args.len() > at
                     && self.m.type_of(args[at]) == i32t
                     && !self.m.const_i32(args[at]).is_some_and(|k| k <= most)
+                    && !(most == 0x7fff_ffc0
+                        && super::opt_v3_bit(super::OPT_V3_TRUST_HEAP_CBV_REACH)
+                        && self.within_buffer_bound(args[at]))
                 {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
@@ -745,6 +754,44 @@ impl Shader {
     /// below the heap's null slot, the limit the clamp would apply).
     pub fn note_listed_slot(&mut self, v: V) {
         self.listed_slots.push(v);
+    }
+
+    /// Records `v` as a byte offset a table's word bounds: the host encodes
+    /// such a word's bytes as an offset below [`CONSTANTS_REACH`]
+    /// (`larp-gpu`'s `descriptor/host.rs`, whose `heap_view_units` asserts
+    /// it). [`Self::op`] then leaves the `UMin(off, 0x7fff_ffc0)` clamp off
+    /// `v` and off `v + k` for a constant `k` within the `0xffc0` bytes the
+    /// reach leaves below that bound (`OPT_V3_TRUST_HEAP_CBV_REACH`).
+    pub fn note_reach_bounded(&mut self, v: V) {
+        self.reach_bounded.push(v);
+    }
+
+    /// Whether `v` is a byte offset proved below the buffer offset clamp
+    /// `0x7fff_ffc0`: a [`Self::note_reach_bounded`] base (`< CONSTANTS_REACH`)
+    /// plus a total of at most `0x7fff_ffc0 - CONSTANTS_REACH = 0xffc0` bytes
+    /// of constant offsets added to it.
+    fn within_buffer_bound(&self, v: V) -> bool {
+        const SLACK: u64 = 0x7fff_ffc0 - CONSTANTS_REACH;
+        fn added(shader: &Shader, v: V, depth: u32) -> Option<u64> {
+            if shader.reach_bounded.contains(&v) {
+                return Some(0);
+            }
+            if depth == 0 {
+                return None;
+            }
+            let (op, a, b) = shader.m.bin_op(v)?;
+            if !matches!(op, super::bitcode::Bin::Add) || shader.m.type_of(v) != shader.t.i32 {
+                return None;
+            }
+            // (One side a constant: what it adds to the same bounded base.)
+            let (constant, base) = match (shader.m.const_i32(a), shader.m.const_i32(b)) {
+                (Some(k), None) => (u64::from(k), b),
+                (None, Some(k)) => (u64::from(k), a),
+                _ => return None,
+            };
+            added(shader, base, depth - 1)?.checked_add(constant)
+        }
+        added(self, v, 4).is_some_and(|bytes| bytes <= SLACK)
     }
 
     /// The dwords of a table's list from the slot whose byte address begins
@@ -1526,6 +1573,39 @@ mod tests {
         assert_ne!(first, second, "the slot index is part of the address");
         assert_eq!(first, again, "the same slot is the same address");
         set_opt_v3(prev);
+    }
+
+    /// `OPT_V3_TRUST_HEAP_CBV_REACH`: a byte offset the host bounds below
+    /// `CONSTANTS_REACH` takes no `UMin(off, 0x7fff_ffc0)`, and neither does
+    /// it plus a constant inside the `0xffc0` bytes the reach leaves below
+    /// that bound - while a larger constant offset, and a run without the
+    /// bit, keep their clamp.
+    #[test]
+    fn a_host_bounded_byte_offset_needs_no_clamp() {
+        let clamps = |on: bool, mark: bool, added: u32| {
+            let prev = set_opt_v3(Some(on));
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let h = s.root_srv_handle(0);
+            let lane = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, s.t.i32, 111, &[]);
+            if mark {
+                s.note_reach_bounded(lane);
+            }
+            let (k, undef, mask, four) = (s.m.i32(added), s.m.undef(s.t.i32), s.m.i8(15), s.m.i32(4));
+            let off = s.m.bin(b, Bin::Add, lane, k);
+            let (_, ops) = crate::emit::shader::recording(|| {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off, undef, mask, four]);
+            });
+            s.m.terminate(b, Term::Ret);
+            set_opt_v3(prev);
+            ops.iter().filter(|o| *o == "binary.i32").count()
+        };
+        assert_eq!(clamps(true, true, 0), 0, "a bounded base needs no clamp");
+        assert_eq!(clamps(true, true, 0xffc0), 0, "nor does it plus the whole margin");
+        assert_eq!(clamps(true, true, 0xffc4), 1, "one byte past the margin keeps it");
+        assert_eq!(clamps(true, false, 0), 1, "an unbounded base keeps it");
+        assert_eq!(clamps(false, true, 0), 1, "the bit off keeps it");
     }
 }
 
