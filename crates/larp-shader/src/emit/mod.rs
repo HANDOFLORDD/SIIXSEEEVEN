@@ -199,6 +199,7 @@ pub fn shader_opt() -> u32 {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_V3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_ELIDE_SELECTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_SPLIT_I64_CMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -263,6 +264,49 @@ pub fn opt_v2_mask() -> u32 {
 
 pub(crate) fn opt_v2_bit(bit: u32) -> bool {
     opt_v2() && (opt_v2_mask() & bit) != 0
+}
+
+/// The third structural optimizer (`LARP_SHADER_OPT_V3`): off unless the
+/// launch asks for it, as [`opt_v2`] is, so a run without it keeps the exact
+/// translations it had before it was added (and the warm cache stays warm).
+pub fn opt_v3() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_OPT_V3.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_v2(std::env::var("LARP_SHADER_OPT_V3").ok().as_deref()))
+}
+
+/// [`opt_v3`]'s passes, one bit each under `LARP_SHADER_OPT_V3_MASK`.
+pub(crate) const OPT_V3_HOIST_HANDLES: u32 = 1 << 0;            // 0x01
+
+/// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
+pub(crate) const OPT_V3_ALL: u32 = 0x0F;
+
+/// The [`opt_v3`] passes the run asks for: [`OPT_V3_ALL`] unless
+/// `LARP_SHADER_OPT_V3_MASK` (decimal or `0x` hex) narrows them.
+pub fn opt_v3_mask() -> u32 {
+    #[cfg(test)]
+    if TEST_OPT_V3.get().is_some() {
+        return u32::MAX;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_SHADER_OPT_V3_MASK") else {
+            return OPT_V3_ALL;
+        };
+        let s = raw.trim();
+        let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => s.parse::<u32>().ok(),
+        };
+        parsed.unwrap_or(OPT_V3_ALL) & OPT_V3_ALL
+    })
+}
+
+pub(crate) fn opt_v3_bit(bit: u32) -> bool {
+    opt_v3() && (opt_v3_mask() & bit) != 0
 }
 
 /// `LARP_SHADER_ELIDE_SELECTS`: the clean-up's intra-block elision of masked

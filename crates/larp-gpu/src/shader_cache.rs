@@ -96,6 +96,14 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
             larp_shader::emit::opt_v2_mask(),
             larp_shader::emit::fast_legacy_mul(),
         );
+        // The third structural optimizer (`LARP_SHADER_OPT_V3`), the same way:
+        // nothing at all with it off, so the key stays the one it had, and its
+        // mask with it on, so every mask keeps its own translations.
+        hash_opt_v3(
+            &mut hash,
+            larp_shader::emit::opt_v3(),
+            larp_shader::emit::opt_v3_mask(),
+        );
         // And the clean-up's structural passes that each have their own
         // opt-out (`LARP_SHADER_ELIDE_SELECTS`, `LARP_SHADER_SPLIT_I64_CMP`,
         // `LARP_SHADER_GUESS_WIDEN`): they change every translation, so a run
@@ -137,6 +145,17 @@ fn hash_opt_v2(hash: &mut blake3::Hasher, on: bool, mask: u32, legacy_mul: bool)
         // (The legacy-multiply lowering can run on its own; its runs must not
         // be served the strict translations.)
         hash.update(b"shader-fast-legacy-mul");
+    }
+}
+
+/// [`build_hash`]'s section for the third structural optimizer
+/// (`LARP_SHADER_OPT_V3`): nothing at all with it off, so a run that boots
+/// without it keeps the exact key it had before it existed (and its warm cache
+/// stays valid); its mask with it on, so every mask has its own translations.
+fn hash_opt_v3(hash: &mut blake3::Hasher, on: bool, mask: u32) {
+    if on {
+        hash.update(b"shader-opt-v3");
+        hash.update(&mask.to_le_bytes());
     }
 }
 
@@ -530,7 +549,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
 
 #[cfg(test)]
 mod fast_shader_tests {
-    use super::{build_hash, hash_opt_v2, hash_structural_passes};
+    use super::{build_hash, hash_opt_v2, hash_opt_v3, hash_structural_passes};
 
     /// `LARP_FAST_SHADER` bitmask for bitmask: a run with the pass on (or on another
     /// mask, for a bisect) gets its own shader cache, never the strict translations.
@@ -565,6 +584,26 @@ mod fast_shader_tests {
         assert_ne!(on.finalize(), other_mask.finalize(), "each mask has its own key");
 
         assert!(!larp_shader::emit::opt_v2(), "the default is off");
+    }
+
+    /// With `LARP_SHADER_OPT_V3` off (the default), the third optimizer adds
+    /// nothing to the key, so a run without it is served the translations of a
+    /// run that never had it; when it is on, its mask is part of the key.
+    #[test]
+    fn the_third_optimizer_is_out_of_the_key_until_it_is_on() {
+        let mut off = blake3::Hasher::new();
+        hash_opt_v3(&mut off, false, 0x0F);
+        assert_eq!(off.finalize(), blake3::hash(b""), "off adds nothing at all");
+
+        let mut on = blake3::Hasher::new();
+        hash_opt_v3(&mut on, true, 0x0F);
+        assert_ne!(on.finalize(), blake3::hash(b""), "on is part of the key");
+
+        let mut other_mask = blake3::Hasher::new();
+        hash_opt_v3(&mut other_mask, true, 0x07);
+        assert_ne!(on.finalize(), other_mask.finalize(), "each mask has its own key");
+
+        assert!(!larp_shader::emit::opt_v3(), "the default is off");
     }
 
     /// Each opt-out structural pass has its own section of the key, so a run

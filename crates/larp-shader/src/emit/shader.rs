@@ -329,6 +329,9 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Immediate sampler handles made in the entry block, by register and
+    /// whether the sampler compares (`OPT_V3_HOIST_HANDLES`).
+    sampler_handles: Vec<(u32, bool, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -419,6 +422,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            sampler_handles: Vec::new(),
             flags: 0,
             ordered_views: false,
             threads: None,
@@ -668,7 +672,19 @@ impl Shader {
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
+    ///
+    /// `OPT_V3_HOIST_HANDLES`: made once, in the entry block, so every branch
+    /// that samples through `s<n>` reuses the one handle (the translation
+    /// used to make a `createHandleFromBinding` + `annotateHandle` pair per
+    /// branch: 66 pairs in one dumped compute program, 17 in another). A
+    /// handle is `ReadNone` and its binding is a constant, so the entry
+    /// block's handle dominates and equals every branch's.
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let cmp = self.cmp_samplers >> n & 1 != 0;
+        let hoist = super::opt_v3_bit(super::OPT_V3_HOIST_HANDLES);
+        if hoist && let Some(&(_, _, h)) = self.sampler_handles.iter().find(|r| r.0 == n && r.1 == cmp) {
+            return h;
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -677,6 +693,7 @@ impl Shader {
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let (i, f) = (self.m.i32(n), self.m.bool(false));
+        let block = if hoist { self.entry } else { block };
         let h = self.op(
             block,
             "createHandleFromBinding",
@@ -685,12 +702,12 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if cmp { 0x8000 } else { 0 };
+        let h = self.annotate(block, h, 14 | cmp, 0);
+        if hoist {
+            self.sampler_handles.push((n, cmp != 0, h));
+        }
+        h
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1363,6 +1380,49 @@ mod tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+
+    fn set_opt_v3(on: Option<bool>) -> Option<bool> {
+        crate::emit::TEST_OPT_V3.replace(on)
+    }
+
+    /// `OPT_V3_HOIST_HANDLES`: an immediate sampler's handle is made once, in
+    /// the entry block, and every branch that samples through it reuses it;
+    /// without the pass each use makes its own pair.
+    #[test]
+    fn hoisting_makes_one_sampler_handle_for_every_branch() {
+        let build = || {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.samplers = 2;
+            let entry = s.entry;
+            let other = s.m.new_block();
+            let first = s.sampler_handle(entry, 0);
+            let again = s.sampler_handle(other, 0);
+            let second = s.sampler_handle(other, 1);
+            let last = s.sampler_handle(other, 0);
+            s.m.terminate(entry, Term::Br(other));
+            s.m.terminate(other, Term::Ret);
+            (entry, first, again, second, last)
+        };
+        let sampler_annotations = |ops: &[String]| {
+            ops.iter().filter(|o| o.starts_with("handle 0xe ")).count()
+        };
+
+        let prev = set_opt_v3(Some(false));
+        let (plain, ops) = crate::emit::shader::recording(build);
+        assert_eq!(sampler_annotations(&ops), 4, "one pair per use without the pass");
+        assert_ne!(plain.1, plain.2, "each use made its own handle");
+        set_opt_v3(prev);
+
+        let prev = set_opt_v3(Some(true));
+        let (hoisted, ops) = crate::emit::shader::recording(build);
+        assert_eq!(sampler_annotations(&ops), 2, "one pair per distinct sampler with it");
+        assert_eq!(hoisted.1, hoisted.2, "the branch reuses the entry block's handle");
+        assert_eq!(hoisted.1, hoisted.4, "and so does a later use of the same sampler");
+        assert_ne!(hoisted.1, hoisted.3, "another sampler has a handle of its own");
+        set_opt_v3(prev);
+    }
+
 }
 
 #[cfg(test)]
