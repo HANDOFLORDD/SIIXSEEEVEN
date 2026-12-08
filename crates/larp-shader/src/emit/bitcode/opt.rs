@@ -2721,6 +2721,7 @@ impl Module {
 
         let mut changed = false;
         let mut removed = vec![false; self.insts.len()];
+        let reuse = crate::emit::opt_v3_bit(crate::emit::OPT_V3_COALESCE_T252_AND_OVERLAP);
 
         for (b, is_reached) in reached.iter().enumerate() {
             if !*is_reached || self.blocks[b].body.is_empty() {
@@ -2748,6 +2749,28 @@ impl Module {
                         continue;
                     }
                     cands.sort_by_key(|c| (c.const_off, c.pos));
+                    if reuse {
+                        // `OPT_V3_COALESCE_T252_AND_OVERLAP`: two reads of the
+                        // same dword of the same view in one store-free
+                        // segment are one read (`v_mul` of a slot the console
+                        // read through four descriptor dwords of one slot, and
+                        // the like). The first read in the block stays; the
+                        // later one's uses take its dword.
+                        let mut kept: Vec<Cand> = Vec::with_capacity(cands.len());
+                        for cand in cands.drain(..) {
+                            let same = kept.last().filter(|p| p.const_off == cand.const_off).map(|p| p.id);
+                            let Some(keep) = same else {
+                                kept.push(cand);
+                                continue;
+                            };
+                            for &ex in &extract0_uses[cand.id as usize] {
+                                module.insts[ex as usize].op = Op::Extract(V::Inst(keep), 0);
+                            }
+                            removed[cand.id as usize] = true;
+                            *changed = true;
+                        }
+                        cands = kept;
+                    }
                     cands.dedup_by_key(|c| c.const_off);
                     let mut idx = 0;
                     while idx < cands.len() {
@@ -4691,13 +4714,19 @@ mod opt_v2_tests {
     struct OptGuard {
         prev_v2: Option<bool>,
         prev_fast: Option<bool>,
+        prev_v3: Option<bool>,
     }
 
     impl OptGuard {
         fn set(v2: bool, fast: bool) -> Self {
+            Self::set_v3(v2, fast, false)
+        }
+
+        fn set_v3(v2: bool, fast: bool, v3: bool) -> Self {
             Self {
                 prev_v2: crate::emit::TEST_OPT_V2.replace(Some(v2)),
                 prev_fast: crate::emit::TEST_FAST_LEGACY_MUL.replace(Some(fast)),
+                prev_v3: crate::emit::TEST_OPT_V3.replace(Some(v3)),
             }
         }
     }
@@ -4706,6 +4735,7 @@ mod opt_v2_tests {
         fn drop(&mut self) {
             crate::emit::TEST_OPT_V2.set(self.prev_v2);
             crate::emit::TEST_FAST_LEGACY_MUL.set(self.prev_fast);
+            crate::emit::TEST_OPT_V3.set(self.prev_v3);
         }
     }
 
@@ -5114,5 +5144,44 @@ mod opt_v2_tests {
                 panic!("dxil.dll rejected vectorized loads: {err}");
             }
         }
+    }
+
+    /// `OPT_V3_COALESCE_T252_AND_OVERLAP`: four consecutive dwords of a
+    /// view table's list, taken through one slot-zero address, are one
+    /// 16-byte load (the descriptors of consecutive slots).
+    #[test]
+    fn consecutive_table_rows_read_as_one_vector_load() {
+        let _g = OptGuard::set_v3(true, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let h = s.root_srv_handle(SLOT_TABLES);
+        // (a table base the console computes: nothing proves it small by itself)
+        let base = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let mut sum = zero;
+        for slot in 0..4 {
+            let byte = s.table_row(b, base, slot);
+            let ld = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, byte, u, m1, al4]);
+            let f = s.m.extract(b, ld, 0);
+            sum = s.m.bin(b, Bin::Add, sum, f);
+        }
+        let bits = s.m.cast(b, Cast::Bitcast, sum, s.t.i32);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, bits, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+        let masks: Vec<u64> = count_calls(&s.m, "dx.op.rawBufferLoad.f32")
+            .into_iter()
+            .filter_map(|id| match &s.m.insts[id as usize].op {
+                Op::Call(_, args) if args[1] == h => s.m.int_k(args[4]).map(|(_, k)| k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(masks, vec![15], "four slots of one table row read as one load");
     }
 }

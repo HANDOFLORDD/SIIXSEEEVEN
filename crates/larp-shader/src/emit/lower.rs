@@ -10508,17 +10508,51 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
+        let k = (*offset as u32).wrapping_add(4 * u32::from(first));
+        // `OPT_V3_COALESCE_T252_AND_OVERLAP`: a descriptor dword that begins
+        // its slot (`k` a whole number of 32-byte slots, no scaled offset)
+        // takes the slot's dwords from the run's own address, made once per
+        // block and table base: the loads of consecutive slots then share it
+        // and the clean-up's vector pass reads four of them as one
+        // (`SHADER_OPT_V2_MASK`'s vector loads; `Shader::table_row`).
+        if root == RootType::Table
+            && k % 32 == 0
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && super::opt_v3_bit(super::OPT_V3_COALESCE_T252_AND_OVERLAP)
+        {
+            let x = self.i32_of(base)?;
+            let byte = self.s.table_row(c, x, k / 32);
+            return Ok(self.table_load(byte));
+        }
         let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
+        let k = self.s.m.i32(k);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    /// The dword of the stage's lists ([`super::shader::SLOT_TABLES`]) at byte
+    /// `byte`, as an integer.
+    fn table_load(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -10540,20 +10574,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.table_load(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,

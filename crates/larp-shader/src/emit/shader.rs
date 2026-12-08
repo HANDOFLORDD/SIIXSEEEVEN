@@ -336,6 +336,11 @@ pub(crate) struct Shader {
     /// within its view heap: the heap handle need not clamp them
     /// (`OPT_V3_ELIDE_PROVEN_CLAMPS`).
     listed_slots: Vec<V>,
+    /// A table's row dwords already lowered in a block, by block and the
+    /// address they begin at (`OPT_V3_COALESCE_T252_AND_OVERLAP`).
+    table_rows: Vec<(usize, V, V)>,
+    /// The slot addresses made from those rows, by block, address and slot.
+    table_addrs: Vec<(usize, V, u32, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -428,6 +433,8 @@ impl Shader {
             root_uavs: Vec::new(),
             sampler_handles: Vec::new(),
             listed_slots: Vec::new(),
+            table_rows: Vec::new(),
+            table_addrs: Vec::new(),
             flags: 0,
             ordered_views: false,
             threads: None,
@@ -738,6 +745,52 @@ impl Shader {
     /// below the heap's null slot, the limit the clamp would apply).
     pub fn note_listed_slot(&mut self, v: V) {
         self.listed_slots.push(v);
+    }
+
+    /// The dwords of a table's list from the slot whose byte address begins
+    /// at `addr` of the address `base`, lowered in `block`: the byte address
+    /// of slot zero of that run, made once per block and base
+    /// (`OPT_V3_COALESCE_T252_AND_OVERLAP`), so the loads of consecutive
+    /// slots share it and read as one vector load.
+    ///
+    /// `addr` is `base` plus a whole number of 32-byte slots: the address is
+    /// taken down to its slot first and the slot's dwords added after, which
+    /// is the same dword for every offset within the run as long as the sum
+    /// cannot wrap 32 bits. The bound keeps it from wrapping: a table base
+    /// past it is no table's (the host's lists are a few megabytes, and the
+    /// read is out of bounds either way, its dwords zero).
+    pub fn table_row(&mut self, block: usize, base: V, slots: u32) -> V {
+        use super::bitcode::Bin;
+        const ROW_REACH: u32 = 0x7FF0_0000;
+        if let Some(&(_, _, _, addr)) = self
+            .table_addrs
+            .iter()
+            .find(|r| r.0 == block && r.1 == base && r.2 == slots)
+        {
+            return addr;
+        }
+        let row = match self.table_rows.iter().find(|r| r.0 == block && r.1 == base) {
+            Some(&(_, _, row)) => row,
+            None => {
+                let reach = self.m.i32(ROW_REACH);
+                let i32t = self.t.i32;
+                let at = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[base, reach]);
+                let five = self.m.i32(5);
+                let two = self.m.i32(2);
+                let index = self.m.bin(block, Bin::LShr, at, five);
+                let row = self.m.bin(block, Bin::Shl, index, two);
+                self.table_rows.push((block, base, row));
+                row
+            }
+        };
+        let addr = if slots == 0 {
+            row
+        } else {
+            let k = self.m.i32(slots * 4);
+            self.m.bin(block, Bin::Add, row, k)
+        };
+        self.table_addrs.push((block, base, slots, addr));
+        addr
     }
 
     /// The handle of a view or sampler read from the view heap, annotated
@@ -1448,6 +1501,32 @@ mod tests {
         set_opt_v3(prev);
     }
 
+    /// `OPT_V3_COALESCE_T252_AND_OVERLAP`'s table rows: the dwords of
+    /// consecutive slots come from one slot-zero address (so the clean-up's
+    /// vector pass can read four at once), and the address is taken down to
+    /// its slot once per block and table base.
+    #[test]
+    fn a_table_row_takes_the_slot_once_and_adds_the_slot_index() {
+        let prev = set_opt_v3(Some(true));
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let base = s.m.i32(0x1234);
+        let ((first, second, again), ops) = crate::emit::shader::recording(|| {
+            let first = s.table_row(b, base, 0);
+            let second = s.table_row(b, base, 3);
+            let again = s.table_row(b, base, 0);
+            (first, second, again)
+        });
+        assert_eq!(
+            ops.iter().filter(|o| *o == "binary.i32").count(),
+            1,
+            "one clamp of the table's base for every row of it, got {ops:?}"
+        );
+        assert_ne!(first, second, "the slot index is part of the address");
+        assert_eq!(first, again, "the same slot is the same address");
+        set_opt_v3(prev);
+    }
 }
 
 #[cfg(test)]
