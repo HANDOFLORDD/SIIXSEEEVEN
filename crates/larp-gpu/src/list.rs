@@ -367,6 +367,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 continue;
             }
             if projected >= IDLE_MOST.0 {
+                host.release();
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -417,6 +418,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            host.release();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;

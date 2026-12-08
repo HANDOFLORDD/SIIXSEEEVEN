@@ -520,8 +520,14 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// footprint of its bytes in `buffer`, and the staging arena the upload
+    /// was cut from (none for a buffer of its own).
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        arena: Option<usize>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1647,7 +1653,7 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some((buffer, at, data, arena)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1707,8 +1713,10 @@ fn detile(
         if mips_precreate() {
             let _ = hosted.texture(crate::texevents::Maker::Thread);
         }
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, arena });
         d.base = data.wrapping_sub(at as usize).cast_const();
+    } else {
+        crate::texevents::cancel_upload(arena);
     }
     d
 }
@@ -2350,6 +2358,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
+            // The upload's piece (an arena's, or a buffer of its own) is
+            // never sent: give it back.
+            for op in &ops {
+                if let Op::Upload { arena, .. } = op {
+                    crate::texevents::cancel_upload(*arena);
+                }
+            }
             return handle;
         }
         // The entry and the ops under the queue's lock, as at a change's
