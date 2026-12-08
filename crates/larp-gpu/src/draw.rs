@@ -429,6 +429,10 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The hardware shading rate the host list was last given
+    /// ([`crate::vrs`]): `None` where it is unknown, as a new or reset list,
+    /// so the next bind that names a program sets it again.
+    host_vrs_rate: Option<D3D12_SHADING_RATE>,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2293,6 +2297,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_vrs_rate,
             host_roots,
             sent: _,
             host_heaps,
@@ -2355,6 +2360,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_vrs_rate = None;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2858,6 +2864,8 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        // (The list's shading rate is a graphics state a compute bind leaves
+        // as it was, so `host_vrs_rate` still says what it is.)
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -2890,6 +2898,9 @@ impl State {
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
+        // The new list has no shading rate set, and what foreign work left
+        // is not known: the next bind that names a program sets its rate.
+        self.host_vrs_rate = None;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
@@ -3298,6 +3309,20 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            // Per-program hardware VRS (`crate::vrs`): a graphics pipeline
+            // whose pixel program is named runs its draws coarser, every
+            // other one at 1x1, and the list is told only where its rate
+            // differs (nothing at all in a run without the switch).
+            if !compute && crate::vrs::active() {
+                let want = p.vrs_rate.unwrap_or(D3D12_SHADING_RATE_1X1);
+                if let Some(rate) = crate::vrs::transition(self.host_vrs_rate, want) {
+                    // SAFETY: an open list; `ID3D12GraphicsCommandList7`
+                    // inherits `ID3D12GraphicsCommandList5`'s call, which sets
+                    // a fixed-function rate that does not outlive the list.
+                    unsafe { list.list7.RSSetShadingRate(rate, None) };
+                    self.host_vrs_rate = Some(rate);
+                }
+            }
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep_pair(&p.pso, &p.root);

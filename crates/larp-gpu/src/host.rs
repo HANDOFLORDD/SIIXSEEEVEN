@@ -2062,6 +2062,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             require_ray_queries(&host.device);
+            crate::vrs::announce(&host.device);
             Some(host)
         }
         Err(e) => {

@@ -585,6 +585,10 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// The hardware shading rate its pixel stage runs at (`crate::vrs`), for
+    /// a program `LARP_VRS_SHADERS` names: `None` for every other pipeline,
+    /// whose draws stay at `1x1` however the list was left.
+    pub(crate) vrs_rate: Option<D3D12_SHADING_RATE>,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -980,6 +984,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                vrs_rate: None,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1028,6 +1033,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let vrs_rate = pixel_vrs_rate(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1042,6 +1048,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                vrs_rate,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1165,6 +1172,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let vrs_rate = pixel_vrs_rate(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1178,6 +1186,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            vrs_rate,
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1425,6 +1434,20 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+}
+
+/// The hardware shading rate this pipeline's pixel stage runs at
+/// (`crate::vrs`): the rate `LARP_VRS_SHADERS` gives the program, `None` for
+/// every other pipeline and for a run without the switch. Worked out once,
+/// when the pipeline is made: a bind only compares the rate it reads here.
+fn pixel_vrs_rate(stages: &[Stage]) -> Option<D3D12_SHADING_RATE> {
+    if !crate::vrs::active() {
+        return None;
+    }
+    stages
+        .iter()
+        .find(|stage| stage.shader.stage == "pixel")
+        .and_then(|stage| crate::vrs::rate_for(&stage.shader.hash))
 }
 
 /// Structural hash of a versioned D3D12 root-signature description (computed
