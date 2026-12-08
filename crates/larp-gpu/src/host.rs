@@ -59,6 +59,7 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 struct TargetViews {
     rtvs: ID3D12DescriptorHeap,
     dsvs: ID3D12DescriptorHeap,
+    uavs: ID3D12DescriptorHeap,
 }
 
 thread_local! {
@@ -11198,8 +11199,10 @@ impl Host {
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
-    /// render target and depth.
-    fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// render target, depth, and unordered access.
+    fn target_views(
+        &self,
+    ) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
         TARGET_VIEWS.with(|views| {
             let views = views.get_or_init(|| {
                 let heap = |kind, count| {
@@ -11216,10 +11219,17 @@ impl Host {
                 TargetViews {
                     rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
                     dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+                    uavs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1),
                 }
             });
             // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            unsafe {
+                (
+                    views.rtvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.dsvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.uavs.GetCPUDescriptorHandleForHeapStart(),
+                )
+            }
         })
     }
 
@@ -11280,6 +11290,12 @@ impl Host {
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+
+    /// This thread's own non-shader-visible unordered access slot, valid until
+    /// another UAV clear on this thread overwrites it.
+    pub(crate) fn uav_slot(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.target_views().2
     }
 }
 
@@ -11649,6 +11665,19 @@ impl HostList {
             }
         }
         Some(layout)
+    }
+
+    /// Current per-subresource layouts of `copy` at this point in the list's
+    /// recording: submitted layouts with this list's barrier entries applied.
+    pub(crate) fn layouts_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> crate::resource::Layouts {
+        let mut layouts = copy.snapshot_layouts();
+        let shape = copy.shape();
+        for (held, sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) {
+                layouts.apply(shape, *sub, *stated);
+            }
+        }
+        layouts
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)

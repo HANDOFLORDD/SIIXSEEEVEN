@@ -168,7 +168,7 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps
@@ -464,18 +464,15 @@ pub(crate) enum View {
 impl View {
     /// Whether the view reads buffer memory (constant buffers, buffer views
     /// of resources or of memory): such views get host slots only for
-    /// draws. So does an unordered-access view of a texture the title
-    /// placed, which gets no host view on any path (`host::make`).
+    /// draws.
     pub(crate) fn is_buffer(&self) -> bool {
         const BUFFER: u32 = 1;
         match self {
-            // A shader view of a texture the title placed has its host
-            // texture whenever its record is there: the registry's
-            // (`crate::texevents`), or the texture of the object at its
-            // memory (`host::placed_texture`), whose bytes come at that
-            // object's statements or from the card. Its slot is made at
-            // the write.
-            View::Placed(unordered, resource, _) => *unordered || resource[0] == BUFFER,
+            // A view of a texture the title placed has its host texture
+            // whenever its record is there: the registry's
+            // (`crate::texevents`), or the texture at its memory
+            // (`host::placed_texture`). Its slot is made at the write.
+            View::Placed(_, resource, _) => resource[0] == BUFFER,
             View::Constant(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()

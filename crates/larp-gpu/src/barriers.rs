@@ -109,10 +109,10 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
-const LAYOUT_RENDER_TARGET: u32 = 2;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
-const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
@@ -369,6 +369,61 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// Builds enhanced discard transitions (`LAYOUT_UNDEFINED -> layout`) for `resource`
+/// over each `(subresource_range, layout)` pair, skipping `LAYOUT_UNDEFINED` entries.
+fn discard_texture_barriers(resource: *mut core::ffi::c_void, subs: &[([u32; 6], u32)]) -> Vec<Texture> {
+    subs.iter()
+        .filter(|&&(_, layout)| layout != LAYOUT_UNDEFINED)
+        .map(|&(sub, layout)| Texture {
+            sync: [SYNC_NONE, SYNC_ALL],
+            access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_UNDEFINED, layout],
+            resource,
+            sub,
+            flags: 0,
+        })
+        .collect()
+}
+
+/// Records enhanced discard transitions (`LAYOUT_UNDEFINED -> layout`) on
+/// `texture` for `list`, dropping prior contents cleanly across any layout.
+pub(crate) fn discard_textures_with_layouts(
+    list: &HostList,
+    texture: &ID3D12Resource,
+    subs: &[([u32; 6], u32)],
+) {
+    let barriers = discard_texture_barriers(texture.as_raw(), subs);
+    if !barriers.is_empty() {
+        record(&list.list7, &[], &barriers);
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+
+    #[test]
+    fn discard_texture_barriers_skips_undefined_and_emits_subresource_ranges() {
+        let dummy = 0x1234usize as *mut core::ffi::c_void;
+        assert!(discard_texture_barriers(dummy, &[([u32::MAX, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED)]).is_empty());
+        let barriers = discard_texture_barriers(
+            dummy,
+            &[
+                ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_DEPTH_STENCIL_READ),
+                ([3, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED),
+            ],
+        );
+        assert_eq!(barriers.len(), 2);
+        assert_eq!(barriers[0].layout, [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(barriers[0].access, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]);
+        assert_eq!(barriers[0].sync, [SYNC_NONE, SYNC_ALL]);
+        assert_eq!(barriers[0].sub, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(barriers[1].layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_READ]);
+        assert_eq!(barriers[1].sub, [2, 0, 0, 0, 0, 0]);
     }
 }
 

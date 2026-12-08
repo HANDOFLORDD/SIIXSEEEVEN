@@ -1175,9 +1175,72 @@ pub(crate) struct HostTexture {
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
 /// plane) once the title named some apart.
-struct Layouts {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Layouts {
     all: u32,
     each: Vec<u32>,
+}
+
+impl Layouts {
+    pub(crate) fn new(all: u32) -> Self {
+        Self { all, each: Vec::new() }
+    }
+
+    pub(crate) fn apply(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        let [mips, slices, planes] = shape;
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        if self.each.is_empty() {
+            if self.all == layout {
+                return;
+            }
+            let Some(total) = subresource_total(shape) else {
+                return;
+            };
+            self.each = vec![self.all; total as usize];
+        }
+        if sub[1] == 0 {
+            if let Some(l) = self.each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(l) = self.each.get_mut(idx) {
+                            *l = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
+
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        if self.each.is_empty() {
+            Some(self.all)
+        } else {
+            self.each.get(subresource as usize).copied()
+        }
+    }
+
+    pub(crate) fn uniform_in(&self, first: u32, count: u32) -> Option<u32> {
+        if self.each.is_empty() {
+            return Some(self.all);
+        }
+        let end = first.checked_add(count)? as usize;
+        let slice = self.each.get(first as usize..end)?;
+        let &first_layout = slice.first()?;
+        slice.iter().all(|&l| l == first_layout).then_some(first_layout)
+    }
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1881,7 +1944,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -1934,39 +1997,18 @@ impl HostTexture {
         }
     }
 
+    /// Snapshot of the current submitted subresource layouts.
+    pub(crate) fn snapshot_layouts(&self) -> Layouts {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        self.layouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply(self.shape, sub, layout);
     }
 
     /// Its mips, array slices and planes.
@@ -2042,14 +2084,31 @@ impl Drop for HostTexture {
     }
 }
 
+/// Computes `[mips, array_slices_or_1, planes]` for host resource description
+/// `desc` and format `plane_count`.
+pub(crate) fn texture_shape_with_planes(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    plane_count: u8,
+) -> [u32; 3] {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(plane_count).max(1)]
+}
+
+/// Total subresource count `[mips, slices, planes]` (`mips * slices * planes`),
+/// returning `None` on overflow.
+pub(crate) fn subresource_total(shape: [u32; 3]) -> Option<u32> {
+    shape[0].checked_mul(shape[1])?.checked_mul(shape[2])
+}
+
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
-fn shape_of(
+pub(crate) fn shape_of(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
+        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, ID3D12Device,
     };
     let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
     let mut device: Option<ID3D12Device> = None;
@@ -2066,8 +2125,7 @@ fn shape_of(
             }
         }
     }
-    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    texture_shape_with_planes(desc, info.PlaneCount)
 }
 
 /// How many textures placed in title memory have a resource of ours
@@ -2424,6 +2482,7 @@ fn hand_out_resource(
     state: u32,
     clear: *const c_void,
     casts: &[u32],
+    register_target: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -2432,7 +2491,7 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
-        if !fills(&desc) {
+        if register_target && !fills(&desc) {
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2488,7 +2547,7 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
-            if !fills(&self.desc) {
+            if !self.host.placed.load(std::sync::atomic::Ordering::Relaxed) && !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
@@ -2620,6 +2679,7 @@ fn committed(
         layout,
         clear,
         casts,
+        true,
         iid,
         out,
     );
@@ -2726,6 +2786,7 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         clear,
         &[],
+        !this.is_null(),
         iid,
         out,
     );
@@ -3215,6 +3276,59 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     })
 }
 
+fn same_uav_texture(written: &ResourceDesc, view_res: &ResourceDesc) -> bool {
+    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+    if written.dimension != view_res.dimension
+        || written.width != view_res.width
+        || written.height != view_res.height
+        || written.depth_or_array_size != view_res.depth_or_array_size
+        || (view_res.mip_levels != 0 && written.mip_levels != view_res.mip_levels)
+        || written.sample_count > 1
+        || view_res.sample_count > 1
+        || written.flags & ALLOW_UNORDERED_ACCESS == 0
+    {
+        return false;
+    }
+    let wf = pc_format(written.format);
+    let vf = pc_format(view_res.format);
+    if vf == 0 || wf == vf {
+        return true;
+    }
+    let typeless = family(wf) == wf && family(wf + 1) == wf;
+    typeless && family(vf) == wf
+}
+
+/// Resolves the resource for a placed texture UAV at `address` with resource
+/// description `desc`: reuses a matching UAV-enabled title texture at `address`
+/// if present, otherwise creates or returns the placed texture ensuring
+/// `ALLOW_UNORDERED_ACCESS`.
+pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if address == 0 {
+        return None;
+    }
+    // SAFETY: 56 bytes in the description's layout.
+    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if read.dimension == BUFFER {
+        return None;
+    }
+    {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&written) = targets.get(&address) {
+            let written = written as This;
+            if same_uav_texture(&resource(written).desc, &read) {
+                return Some(written);
+            }
+        }
+    }
+    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+    let mut uav_desc = *desc;
+    uav_desc[12] |= ALLOW_UNORDERED_ACCESS;
+    if uav_desc[9] == 0 {
+        uav_desc[9] = 1;
+    }
+    texture_at(address, &uav_desc)
+}
+
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
@@ -3308,6 +3422,7 @@ pub(crate) extern "system" fn create_placed(
         crate::barriers::state_layout(state),
         clear,
         &[],
+        true,
         iid,
         out,
     );
@@ -3576,5 +3691,103 @@ mod texture_at_cache_tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(misses, 5);
+    }
+
+    #[test]
+    fn texture_shape_and_subresource_total_include_planes_and_check_overflow() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        };
+        let mut d2d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 3,
+            MipLevels: 4,
+            ..Default::default()
+        };
+        assert_eq!(texture_shape_with_planes(&d2d, 2), [4, 3, 2]);
+        assert_eq!(subresource_total([4, 3, 2]), Some(24));
+
+        d2d.MipLevels = 0;
+        d2d.DepthOrArraySize = 0;
+        assert_eq!(texture_shape_with_planes(&d2d, 0), [1, 1, 1]);
+
+        let d3d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 8,
+            MipLevels: 5,
+            ..Default::default()
+        };
+        assert_eq!(texture_shape_with_planes(&d3d, 1), [5, 1, 1]);
+        assert_eq!(subresource_total([u32::MAX, 2, 1]), None);
+        assert_eq!(subresource_total([1 << 16, 1 << 16, 2]), None);
+    }
+
+    #[test]
+    fn layouts_track_multi_plane_subresource_ranges_uniform_and_mixed() {
+        let shape = [2, 2, 2]; // 8 subresources: plane 0 = 0..4, plane 1 = 4..8
+        let mut layouts = Layouts::new(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE);
+        assert_eq!(layouts.uniform_in(0, 8), Some(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE));
+        assert_eq!(layouts.uniform_in(4, 4), Some(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE));
+
+        // Transition plane 1 (stencil) to common layout.
+        layouts.apply(shape, [0, 2, 0, 2, 1, 1], crate::barriers::LAYOUT_COMMON);
+        assert_eq!(layouts.uniform_in(0, 8), None);
+        assert_eq!(layouts.uniform_in(0, 4), Some(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE));
+        assert_eq!(layouts.uniform_in(4, 4), Some(crate::barriers::LAYOUT_COMMON));
+        assert_eq!(layouts.layout_of(6), Some(crate::barriers::LAYOUT_COMMON));
+        assert_eq!(layouts.layout_of(8), None);
+
+        // Transition plane 0 to common as well -> collapses back to uniform.
+        layouts.apply(shape, [0, 2, 0, 2, 0, 1], crate::barriers::LAYOUT_COMMON);
+        assert_eq!(layouts.uniform_in(0, 8), Some(crate::barriers::LAYOUT_COMMON));
+        assert!(layouts.each.is_empty());
+    }
+
+    #[test]
+    fn uav_texture_matching_and_placed_fallback_preserve_uav_flag() {
+        let base = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0x4, // ALLOW_UNORDERED_ACCESS
+        };
+        let mut view_no_flag = base;
+        view_no_flag.flags = 0;
+        assert!(same_uav_texture(&base, &view_no_flag));
+
+        let mut rt_only = base;
+        rt_only.flags = 0x1; // ALLOW_RENDER_TARGET without UAV
+        assert!(!same_uav_texture(&rt_only, &view_no_flag));
+
+        let mut mismatched_typed = base;
+        mismatched_typed.format = 30; // R8G8B8A8_UINT vs R8G8B8A8_UNORM
+        assert!(!same_uav_texture(&base, &mismatched_typed));
+
+        let mut typeless = base;
+        typeless.format = 27; // R8G8B8A8_TYPELESS
+        assert!(same_uav_texture(&typeless, &mismatched_typed));
+
+        let addr = 0x0000_6C00_1000_0000u64;
+        let mut raw = [0u32; 14];
+        raw[0] = 3;
+        raw[4] = 64;
+        raw[6] = 64;
+        raw[7] = (1 << 16) | 1;
+        raw[8] = 28;
+        let tex = uav_texture_at(addr, &raw).expect("placed UAV texture created");
+        assert!(made_for_views(tex));
+        assert_ne!(resource(tex).desc.flags & 0x4, 0);
+        assert_eq!(object_at(addr), None);
     }
 }

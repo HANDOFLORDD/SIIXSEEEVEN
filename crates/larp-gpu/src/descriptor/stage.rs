@@ -1,4 +1,4 @@
-﻿//! Host views made once per record, for the lists of view slots a draw's
+//! Host views made once per record, for the lists of view slots a draw's
 //! tables are read through (`crate::draw`, `table_lists`).
 //!
 //! The title makes a view once, when it makes the resource, and a draw
@@ -1691,11 +1691,28 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let now = now();
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
+    if let Some(got) = lookup_shared(shared, key, now) {
+        return got;
+    }
+    if !make {
+        return Got::Gone;
+    }
+    let Some(view) = view_at(i, generation) else {
+        count(N::Gone);
+        return Got::Gone;
+    };
+    match make_kept(view, key) {
+        Ok(kept) => cache_shared_kept(shared, kept, key, now),
+        Err(got) => got,
+    }
+}
+
+fn lookup_shared(shared: &mut Map<Arc<Kept>>, key: u64, now: u64) -> Option<Got> {
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
             touch(&found.used, now);
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            return Some(Got::Staged(Taken::kept(found, Found::Fallback, false)));
         }
         // Out of its map and its index, it ends.
         let stale = shared.remove(&key);
@@ -1706,45 +1723,37 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         drop(ranged);
         count(N::Stale);
     }
-    if !make {
-        return Got::Gone;
-    }
-    let Some(view) = view_at(i, generation) else {
-        count(N::Gone);
-        return Got::Gone;
-    };
-    match make_kept(view, key) {
-        Ok(kept) => {
-            if let Some((start, end)) = kept.range {
-                let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                // A change told while it was made (after the stamp) that
-                // meets it: this bind uses it, no other finds it, and it
-                // ends now, counted as moved ([`MOVED`]: the list that takes
-                // its word is taken again at its next bind). (A change told
-                // after this look finds it in `ranged` and says so on it.)
-                if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
-                    moved_now();
-                    count(N::MetWhileMade);
-                    retire(Ended::Kept(kept.clone()));
-                    return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
-                }
-                // (One left in the index under the record's words is in no
-                // map: no look finds it.)
-                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
-                drop(ranged);
-                if let Some(was) = was {
-                    retire(Ended::Kept(was));
-                }
-            }
-            kept.used.store(now, Relaxed);
-            // (None is there: the map was found without one, under its lock.)
-            if let Some(was) = shared.insert(key, kept.clone()) {
-                retire(Ended::Kept(was));
-            }
-            Got::Staged(Taken::kept(&kept, Found::Fallback, true))
+    None
+}
+
+fn cache_shared_kept(shared: &mut Map<Arc<Kept>>, kept: Arc<Kept>, key: u64, now: u64) -> Got {
+    if let Some((start, end)) = kept.range {
+        let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        // A change told while it was made (after the stamp) that
+        // meets it: this bind uses it, no other finds it, and it
+        // ends now, counted as moved ([`MOVED`]: the list that takes
+        // its word is taken again at its next bind). (A change told
+        // after this look finds it in `ranged` and says so on it.)
+        if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
+            moved_now();
+            count(N::MetWhileMade);
+            retire(Ended::Kept(kept.clone()));
+            return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
         }
-        Err(got) => got,
+        // (One left in the index under the record's words is in no
+        // map: no look finds it.)
+        let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
+        drop(ranged);
+        if let Some(was) = was {
+            retire(Ended::Kept(was));
+        }
     }
+    kept.used.store(now, Relaxed);
+    // (None is there: the map was found without one, under its lock.)
+    if let Some(was) = shared.insert(key, kept.clone()) {
+        retire(Ended::Kept(was));
+    }
+    Got::Staged(Taken::kept(&kept, Found::Fallback, true))
 }
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
@@ -1793,7 +1802,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let range = range(&view);
     let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let buffer = is_buffer_kept(&view, range);
     if null {
         count(N::Nulls);
     } else {
@@ -2125,15 +2134,23 @@ fn refused_kind(view: &View) -> usize {
     }
 }
 
+fn is_placed_texture(view: &View) -> bool {
+    matches!(view, View::Placed(_, resource, _) if resource[0] != BUFFER)
+}
+
+fn is_buffer_kept(view: &View, range: Option<(u64, u64)>) -> bool {
+    range.is_some() && !is_placed_texture(view)
+}
+
 /// The addresses whose changes ([`changed`]) `view` is made again for: the
 /// title memory a buffer view's host copy is found by; the address of a
-/// placed texture (for the title's texture events, and for
-/// `crate::formatviews`: a view in another format there is a view of the
-/// texture the host writes there, while one does); none for another view
-/// of a texture.
+/// placed texture (for the title's texture events, for `crate::formatviews`,
+/// and for placed texture UAVs resolved via `TARGETS_AT` / `uav_texture_at`:
+/// a view there may resolve to another texture or none); none for another
+/// view of a texture.
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
-        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+        View::Placed(_, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             Some((address, address.saturating_add(1)))
         }
@@ -2464,7 +2481,7 @@ pub(crate) fn line(frames: f64) {
         for shared in &SHARED {
             if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
-                    let texture = super::host::is_texture_view(&k.view);
+                    let texture = super::host::is_texture_view(&k.view) || is_placed_texture(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
                     let copy = k.resolved.as_ref().map(|(copy, ..)| [copy.window(), copy.owned(), copy.fed()]);
                     (texture, unordered, k.range.map(|r| r.0), copy.unwrap_or([false; 3]))
@@ -2596,5 +2613,133 @@ mod cadence_tests {
         assert_eq!(IDLE_FRAMES % SWEEP_FRAMES, 0, "a whole number of sweeps");
         const FPS_25: u64 = 25;
         assert!(IDLE_FRAMES / FPS_25 >= 2, "two seconds of retention at 25 fps");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placed_view(unordered: bool, dimension: u32, address: u64, len: u64) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = dimension;
+        resource[4] = len as u32;
+        resource[5] = (len >> 32) as u32;
+        let mut desc = [0u32; 16];
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(unordered, resource, desc)
+    }
+
+    fn test_kept(view: View, key: u64, stamp: u64) -> Arc<Kept> {
+        let view_range = range(&view);
+        let is_texture = is_placed_texture(&view);
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view,
+            key,
+            range: view_range,
+            stamp,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            is_texture,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    #[test]
+    fn placed_texture_uav_has_address_range_and_is_not_classified_as_buffer() {
+        let addr2d = 0x0000_6D00_1000_0000u64;
+        let view2d = placed_view(true, 3, addr2d, 64);
+        assert_eq!(range(&view2d), Some((addr2d, addr2d + 1)));
+        assert!(is_placed_texture(&view2d));
+        assert!(!is_buffer_kept(&view2d, range(&view2d)));
+
+        let addr3d = 0x0000_6D00_2000_0000u64;
+        let view3d = placed_view(true, 4, addr3d, 16);
+        assert_eq!(range(&view3d), Some((addr3d, addr3d + 1)));
+        assert!(is_placed_texture(&view3d));
+        assert!(!is_buffer_kept(&view3d, range(&view3d)));
+
+        let addr_srv = 0x0000_6D00_3000_0000u64;
+        let view_srv = placed_view(false, 3, addr_srv, 64);
+        assert_eq!(range(&view_srv), Some((addr_srv, addr_srv + 1)));
+        assert!(is_placed_texture(&view_srv));
+        assert!(!is_buffer_kept(&view_srv, range(&view_srv)));
+
+        let addr_buf = 0x0000_6D00_4000_0000u64;
+        let view_buf = placed_view(true, BUFFER, addr_buf, 256);
+        assert_eq!(range(&view_buf), Some((addr_buf, addr_buf + 256)));
+        assert!(!is_placed_texture(&view_buf));
+        assert!(is_buffer_kept(&view_buf, range(&view_buf)));
+    }
+
+    #[test]
+    fn placed_texture_uav_kept_is_invalidated_on_address_change_and_concurrent_change() {
+        let mut live = Live::default();
+        live.begin();
+
+        let addr = 0x0000_6D00_5000_0000u64;
+        let view = placed_view(true, 3, addr, 64);
+        let key1 = 0xD165_2001_0000_0001u64;
+        let now = now();
+        let kept = test_kept(view.clone(), key1, SEQ.load(SeqCst));
+
+        let got = {
+            let mut guard = shard(key1).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            cache_shared_kept(shared, kept.clone(), key1, now)
+        };
+        assert!(matches!(got, Got::Staged(_)));
+
+        // Unchanged address continues to serve the cached Kept.
+        let hit = {
+            let mut guard = shard(key1).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            lookup_shared(shared, key1, now)
+        };
+        assert!(matches!(hit, Some(Got::Staged(_))));
+        assert!(!kept.met.load(Acquire));
+
+        // Dropping/replacing a TARGETS_AT Resource at `addr` calls changed(addr, addr + 1).
+        let moved_before = moved();
+        changed(addr, addr + 1);
+        assert!(kept.met.load(Acquire), "RANGED_PLACED must invalidate placed texture UAV Kept");
+        assert!(moved() > moved_before);
+
+        // Next lookup evicts the stale Kept from SHARED and RANGED_PLACED.
+        let after = {
+            let mut guard = shard(key1).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            let got = lookup_shared(shared, key1, now);
+            assert!(!shared.contains_key(&key1));
+            got
+        };
+        assert!(after.is_none());
+        assert!(unranged(key1).is_none());
+
+        // Concurrent change between make_kept stamp and RANGED_PLACED registration refuses caching.
+        let key2 = 0xD165_2001_0000_0002u64;
+        let stamp_before = SEQ.load(SeqCst);
+        changed(addr, addr + 1);
+        let kept2 = test_kept(view, key2, stamp_before);
+        let got2 = {
+            let mut guard = shard(key2).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            let got = cache_shared_kept(shared, kept2, key2, now);
+            assert!(!shared.contains_key(&key2));
+            got
+        };
+        assert!(matches!(got2, Got::Staged(_)));
+        assert!(unranged(key2).is_none());
+
+        live.end();
     }
 }
