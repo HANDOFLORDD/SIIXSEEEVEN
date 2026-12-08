@@ -55,7 +55,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -106,6 +106,70 @@ fn cooldown(kind: Kind) -> std::time::Duration {
         Kind::Upload => std::time::Duration::from_secs(60),
         Kind::Card | Kind::ReadBack | Kind::Shared => COOLDOWN,
     }
+}
+
+/// `LARP_VRAM_TIGHT=1` (default off): whether idle memory is let go of sooner
+/// while the card's own budget has less than [`TIGHT_HEADROOM`] free, so a
+/// title whose working set is just over an 8 GB card's budget (the Series X
+/// boot: 7,656 MB against 7,201) fits without WDDM spilling. Off, every pool
+/// keeps the cushions it had.
+pub(crate) fn vram_tight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_vram_tight(std::env::var("LARP_VRAM_TIGHT").ok().as_deref()))
+}
+
+/// `1`/`on`/`true`/`yes` turn [`vram_tight`] on; an unset value, `0`, `off`,
+/// `false` and `no` leave it off.
+pub(crate) fn parse_vram_tight(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// The headroom under which [`vram_tight`] trims: 768 MiB of the card's own
+/// budget free.
+const TIGHT_HEADROOM: u64 = 768 << 20;
+
+/// How long an emptied card heap is kept under pressure ([`tight`]): five
+/// seconds, the floor below which a heap would be made and released every
+/// frame.
+const TIGHT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the card's own budget had less than [`TIGHT_HEADROOM`] free at the
+/// last look: what [`vram_tight`] trims by. Refreshed once a second by
+/// [`trim_idle`], not per buffer given back (the DXGI query is a call).
+static TIGHT_NOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card's memory is tight right now: `LARP_VRAM_TIGHT` on and the
+/// headroom at the last look under [`TIGHT_HEADROOM`].
+pub(crate) fn tight() -> bool {
+    vram_tight() && TIGHT_NOW.load(Ordering::Relaxed)
+}
+
+/// The card's own headroom as DXGI reports it: its budget less what is in use.
+fn headroom() -> Option<u64> {
+    crate::host::host_if_initialized()
+        .and_then(|h| h.video_memory_groups())
+        .map(|[own, _]| own[0].saturating_sub(own[1]))
+}
+
+/// [`tight`] as the DXGI query answers it.
+fn look_tight() -> bool {
+    vram_tight() && headroom().is_some_and(|headroom| headroom < TIGHT_HEADROOM)
+}
+
+/// [`cushion`] under pressure ([`tight`]): the card's empty heaps thin to the
+/// one kept for the next buffer. Every other kind keeps its own: upload memory
+/// is the PC's, and its four heaps are what keeps the texture events' arenas
+/// from re-making heaps the driver serialises.
+fn cushion_tight(kind: Kind) -> usize {
+    if kind == Kind::Card { 1 } else { cushion(kind) }
+}
+
+/// [`cooldown`] under pressure ([`tight`]): the card's last spare goes after
+/// [`TIGHT_COOLDOWN`]. Every other kind keeps its own.
+fn cooldown_tight(kind: Kind) -> std::time::Duration {
+    if kind == Kind::Card { TIGHT_COOLDOWN } else { cooldown(kind) }
 }
 
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
@@ -177,6 +241,19 @@ fn release_plan(
     cushion: usize,
     cooldown: std::time::Duration,
 ) -> Vec<usize> {
+    release_plan_keeping(heaps, now, cushion, cooldown, true)
+}
+
+/// [`release_plan`], and with `keep_newest` false even the last empty heap goes once it has
+/// been empty for `cooldown` (the card's spare under pressure: its bytes go back to the
+/// budget, and a heap is made again when a buffer of that kind needs one).
+fn release_plan_keeping(
+    heaps: impl IntoIterator<Item = (bool, Option<std::time::Instant>)>,
+    now: std::time::Instant,
+    cushion: usize,
+    cooldown: std::time::Duration,
+    keep_newest: bool,
+) -> Vec<usize> {
     let mut empty: Vec<(std::time::Instant, usize)> = heaps
         .into_iter()
         .enumerate()
@@ -187,7 +264,8 @@ fn release_plan(
     empty.sort_unstable_by_key(|&(since, _)| since);
     let excess = empty.len().saturating_sub(cushion.max(1));
     let mut release: Vec<usize> = empty.drain(..excess).map(|(_, i)| i).collect();
-    if empty.len() > 1 {
+    let least = if keep_newest { 2 } else { 1 };
+    if empty.len() >= least {
         let (since, i) = empty[0];
         if now.saturating_duration_since(since) >= cooldown {
             release.push(i);
@@ -197,14 +275,33 @@ fn release_plan(
 }
 
 /// [`release_plan`] for `pool`, taken out of its table (`None` left in each number, kept for the
-/// next heap made): the heaps are dropped by the caller, outside `POOLS`.
-fn release_now(pool: &mut Pool, kind: Kind, now: std::time::Instant) -> Vec<Heap> {
-    let plan = release_plan(
-        pool.heaps.iter().map(|h| h.as_ref().map_or((false, None), |h| (h.empty(), h.emptied_at))),
-        now,
-        cushion(kind),
-        cooldown(kind),
-    );
+/// next heap made): the heaps are dropped by the caller, outside `POOLS`. Under pressure
+/// ([`tight`]) the card's kind trims to one spare after [`TIGHT_COOLDOWN`]; every other kind
+/// keeps its cushion ([`cushion_tight`]).
+fn release_now(pool: &mut Pool, kind: Kind, now: std::time::Instant, tight: bool) -> Vec<Heap> {
+    let (cushion, cooldown) = if tight {
+        (cushion_tight(kind), cooldown_tight(kind))
+    } else {
+        (cushion(kind), cooldown(kind))
+    };
+    let plan = if tight {
+        // (under pressure even the card's last spare goes: its bytes are the
+        // card's budget's again)
+        release_plan_keeping(
+            pool.heaps.iter().map(|h| h.as_ref().map_or((false, None), |h| (h.empty(), h.emptied_at))),
+            now,
+            cushion,
+            cooldown,
+            false,
+        )
+    } else {
+        release_plan(
+            pool.heaps.iter().map(|h| h.as_ref().map_or((false, None), |h| (h.empty(), h.emptied_at))),
+            now,
+            cushion,
+            cooldown,
+        )
+    };
     plan.into_iter().filter_map(|i| pool.heaps[i].take()).collect()
 }
 
@@ -221,14 +318,18 @@ fn release_heaps(kind: usize, released: impl IntoIterator<Item = Heap>) {
 
 /// Once a second ([`crate::host::sweep`]) and after a piece comes back: lets go of the heaps of
 /// every kind that have been empty for [`COOLDOWN`] past the kind's cushion, and of any past the
-/// second at once.
+/// second at once. Under `LARP_VRAM_TIGHT` with the card's headroom low, the card's kind trims
+/// to one spare ([`cushion_tight`], [`cooldown_tight`]).
 pub(crate) fn trim_idle() {
+    // (the DXGI query once a second, not per buffer given back)
+    TIGHT_NOW.store(look_tight(), Ordering::Relaxed);
     let now = std::time::Instant::now();
+    let tight = tight();
     let released = {
         let mut pools = pools();
         let mut released: Vec<(usize, Heap)> = Vec::new();
         for (kind, pool) in pools.iter_mut().enumerate() {
-            released.extend(release_now(pool, Kind::of(kind), now).into_iter().map(|h| (kind, h)));
+            released.extend(release_now(pool, Kind::of(kind), now, tight).into_iter().map(|h| (kind, h)));
         }
         released
     };
@@ -432,7 +533,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if h.empty() {
             h.emptied_at.get_or_insert(now);
         }
-        release_now(pool, Kind::of(kind), now)
+        release_now(pool, Kind::of(kind), now, tight())
     };
     release_heaps(kind, released);
 }
@@ -639,7 +740,8 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::{COOLDOWN, Kind, STEP, cooldown, cushion, fullest, most, release_plan, size};
+    use super::{COOLDOWN, Kind, STEP, TIGHT_COOLDOWN, cooldown, cooldown_tight, cushion, cushion_tight, fullest, most,
+                parse_vram_tight, release_plan, release_plan_keeping, size};
     use std::time::{Duration, Instant};
 
     /// [`release_plan`] with the card's cushion and cooldown (the rules every
@@ -745,8 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn card_heaps_trim_past_two_while_four_upload_heaps_stay() {
-        let t0 = Instant::now();
+    fn card_heaps_trim_past_two_while_four_upload_heaps_stay() {        let t0 = Instant::now();
         let now = t0 + Duration::from_millis(50);
         let four = |n: usize| -> Vec<(bool, Option<Instant>)> {
             (0..n).map(|i| (true, Some(t0 + Duration::from_millis(i as u64)))).collect()
@@ -840,5 +941,50 @@ mod tests {
             assert_eq!(makes.load(Ordering::SeqCst), 1, "one heap made for eight takes");
             assert_eq!(cuts, (0..8).map(|i| i * PIECE).collect::<Vec<_>>(), "distinct pieces of it");
         });
+    }
+
+    /// `LARP_VRAM_TIGHT`: `1`/`on`/`true`/`yes`, and off for anything else.
+    #[test]
+    fn the_vram_tight_switch_is_off_unless_it_is_asked_for() {
+        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(parse_vram_tight(on), "{on:?} is on");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+            assert!(!parse_vram_tight(off), "{off:?} is off");
+        }
+    }
+
+    /// Under pressure only the card's kind thins: one spare, five seconds.
+    /// Upload memory keeps its four heaps and its minute (the texture events'
+    /// arenas), and read-back and shared memory keep two and fifteen seconds.
+    #[test]
+    fn only_the_cards_heaps_thin_under_pressure() {
+        assert_eq!((cushion_tight(Kind::Card), cooldown_tight(Kind::Card)), (1, Duration::from_secs(5)));
+        assert_eq!((cushion_tight(Kind::Upload), cooldown_tight(Kind::Upload)), (4, Duration::from_secs(60)));
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            assert_eq!((cushion_tight(kind), cooldown_tight(kind)), (2, COOLDOWN));
+        }
+        // (the floor below which a heap would be made and released every frame)
+        assert_eq!(TIGHT_COOLDOWN, Duration::from_secs(5));
+        assert!(cooldown_tight(Kind::Card) >= TIGHT_COOLDOWN);
+    }
+
+    /// Three empty card heaps just emptied: two go at once (one spare stays),
+    /// and the spare goes after five seconds, not fifteen.
+    #[test]
+    fn tight_card_heaps_trim_to_one_spare_after_five_seconds() {
+        let t0 = Instant::now();
+        let t = |ms| Some(t0 + Duration::from_millis(ms));
+        let three = [(true, t(0)), (true, t(1)), (true, t(2))];
+        let tight = |heaps: &[(bool, Option<Instant>)], now: Instant| {
+            // (the policy `release_now` takes under pressure: even the last spare goes)
+            release_plan_keeping(heaps.to_vec(), now, cushion_tight(Kind::Card), cooldown_tight(Kind::Card), false)
+        };
+        assert_eq!(tight(&three, t0 + Duration::from_millis(3)), [0, 1]);
+        // (five seconds after the spare emptied, it goes too: no heap is left
+        // empty on the card's budget)
+        assert_eq!(tight(&three, t0 + Duration::from_millis(5_003)), [0, 1, 2]);
+        // (the same three at the normal cushion: only the oldest goes)
+        assert_eq!(plan(three, t0 + Duration::from_millis(3)), [0]);
     }
 }

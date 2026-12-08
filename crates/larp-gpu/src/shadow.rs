@@ -1581,6 +1581,17 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+/// How many frames a copy must have been unasked for before [`let_go_idle`]
+/// lets it go: four, and two while the card's memory is tight
+/// ([`crate::heaps::tight`]: `LARP_VRAM_TIGHT` with the headroom low), so the
+/// copies of dead streaming cells go in half the frames.
+const IDLE_FRAMES: u64 = 4;
+
+/// [`IDLE_FRAMES`] under pressure.
+fn idle_frames(tight: bool) -> u64 {
+    if tight { IDLE_FRAMES / 2 } else { IDLE_FRAMES }
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -1596,7 +1607,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
+    let frames = idle_frames(crate::heaps::tight());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1617,7 +1628,7 @@ pub(crate) fn let_go_idle() {
                 let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, frames)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -4955,6 +4966,16 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy nothing asks for is let go after [`IDLE_FRAMES`], and in half the
+    /// frames while the card's memory is tight (`LARP_VRAM_TIGHT` with the
+    /// headroom low).
+    #[test]
+    fn an_idle_copy_goes_in_half_the_frames_when_vram_is_tight() {
+        assert_eq!(IDLE_FRAMES, 4);
+        assert_eq!(idle_frames(false), 4);
+        assert_eq!(idle_frames(true), 2);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

@@ -371,6 +371,25 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
 
+/// `LARP_HOSTMEM_LOG` (set and not `0`/`off`/`false`/`no`), or
+/// `LARP_CARD_TIMES` (the GPU X-Ray's), asks for the account's line.
+pub(crate) fn log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hostmem_log(std::env::var("LARP_HOSTMEM_LOG").ok().as_deref()) || crate::cardzones::times()
+    })
+}
+
+/// [`log_on`]'s switch: an empty value, `0`, `off`, `false` or `no` is off, and
+/// so is an unset one.
+pub(crate) fn parse_hostmem_log(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
+        let raw = raw.trim();
+        !raw.is_empty()
+            && !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
 static START: OnceLock<Instant> = OnceLock::new();
@@ -379,8 +398,14 @@ static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
+///
+/// A release build caps logging at info (`larp_core::logging`), so the line
+/// would never be written there as a debug line: with [`log_on`] it is an
+/// info one (the GPU X-Ray's twelve-pool ledger).
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    if !tracing::enabled!(tracing::Level::DEBUG) && !log_on() {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
@@ -398,9 +423,41 @@ pub(crate) fn second() {
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
-    let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
+    let message = account_line(
+        &a,
+        kept,
+        groups,
+        passed,
+        title_wc_heap_use(),
+        UNTAGGED.load(Ordering::Relaxed),
+        &crate::cardmem::line(&a, kept),
+    );
+    if log_on() {
+        tracing::info!("{message}");
+    } else {
+        tracing::debug!("{message}");
+    }
+}
+
+/// The account's line in words: its pools by where they lie, its heaps' free
+/// space, the system's count and the pools nothing names, the title's
+/// write-combined heap, and `cardmem`'s figures. `analyze-gpu.ps1`'s
+/// `$hostmemRe` parses this shape: `on the card N: <pools>; free in the
+/// layer's heaps there N (of it in the streamed textures' heaps N); in the PC's
+/// memory N: <pools>; free in the layer's heaps there N; the system's count: …
+/// ; on the card and in no pool …: N`.
+fn account_line(
+    a: &Account,
+    kept: u64,
+    groups: Option<[[u64; 4]; 2]>,
+    passed: bool,
+    wc: Option<[u64; 3]>,
+    untagged: u64,
+    cardmem: &str,
+) -> String {
+    let mb = |b: u64| b >> 20;
     let list = |place: Place| {
         a.largest(place)
             .iter()
@@ -430,7 +487,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -442,7 +499,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         list(Place::Pc),
         mb(a.free[1]),
         system,
-        match title_wc_heap_use() {
+        match wc {
             Some([used, size, largest]) if size > 0 => format!(
                 "; the title's write-combined heap: {} of {} handed out, its largest allocation {}{}",
                 mb(used),
@@ -461,10 +518,81 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             ),
             _ => String::new(),
         },
-        match UNTAGGED.load(Ordering::Relaxed) {
+        match untagged {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
-    );
+        cardmem
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `LARP_HOSTMEM_LOG`: set is on unless it says off (and unset is off:
+    /// `LARP_CARD_TIMES` is the GPU X-Ray's other way in, [`log_on`]).
+    #[test]
+    fn the_ledger_switch_is_off_unless_it_is_set() {
+        for on in [Some("1"), Some("on"), Some("yes"), Some(" true "), Some("2")] {
+            assert!(parse_hostmem_log(on), "{on:?} is on");
+        }
+        for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("FALSE"), Some("no")] {
+            assert!(!parse_hostmem_log(off), "{off:?} is off");
+        }
+    }
+
+    /// The line `analyze-gpu.ps1` parses (`$hostmemRe`): the card's pools and
+    /// its heaps' free space, the PC's pools and its heaps' free space, the
+    /// system's count, the pool nothing names, and the card-memory figures.
+    #[test]
+    fn the_ledger_line_keeps_the_shape_the_x_ray_parses() {
+        let mut pools = [[0u64; 2]; N];
+        pools[Pool::Streamed as usize][Place::Card as usize] = 512 << 20;
+        pools[Pool::Copies as usize][Place::Card as usize] = 256 << 20;
+        pools[Pool::Upload as usize][Place::Pc as usize] = 64 << 20;
+        let a = Account { pools, free: [8 << 20, 2 << 20], streamed_free: 4 << 20 };
+        let line = account_line(
+            &a,
+            32 << 20,
+            Some([[7300 << 20, 7656 << 20, 0, 0], [0, 0, 0, 0]]),
+            false,
+            None,
+            0,
+            "; the card's budget: 700 of 720 MB",
+        );
+        assert!(
+            line.starts_with("the layer's memory on the host device, MB: on the card 776: "),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("{} 512 (kept mip textures 32)", Pool::Streamed.name())),
+            "{line}"
+        );
+        assert!(line.contains(&format!("{} 256", Pool::Copies.name())), "{line}");
+        assert!(
+            line.contains("; free in the layer's heaps there 8 (of it in the streamed textures' heaps 4)"),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "; in the PC's memory 66: {} 64; free in the layer's heaps there 2;",
+                Pool::Upload.name()
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains("the system's count: the card's own memory in use 7656 of a budget of 7300"),
+            "{line}"
+        );
+        assert!(
+            line.contains("on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, pipelines, descriptor heaps): 6880"),
+            "{line}"
+        );
+        assert!(line.ends_with(": 6880; the card's budget: 700 of 720 MB"), "{line}");
+        // (a line written as the card first passes its budget says so)
+        let over = account_line(&a, 0, None, true, None, 0, "");
+        assert!(over.starts_with("the layer's memory on the host device, MB, as the card's use passes its budget: "), "{over}");
+        assert!(over.contains("the system reports no figures"), "{over}");
+    }
 }
