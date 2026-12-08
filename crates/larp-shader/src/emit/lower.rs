@@ -6478,7 +6478,15 @@ impl<'a> Lower<'a> {
             return Err("a float result outside a VGPR");
         };
         let reg = Reg::V(reg);
+        // `OPT_V3_SATURATE_CLEARS_RISKY`: a result that is finite whatever
+        // the inputs are cannot make `0 × Inf` or `0 × NaN`: the legacy
+        // multiply's zero guard is not needed for it. (`v.clamp` covers the
+        // saturate itself; see [`Self::bounded_finite`] for the rest.)
+        let bounded = !v.clamp
+            && super::opt_v3_bit(super::OPT_V3_SATURATE_CLEARS_RISKY)
+            && self.bounded_finite(inst);
         let risky = !v.clamp
+            && !bounded
             && (self.risky_floats.contains(&f) || inst.reads.iter().any(|&(_, rv)| self.risky_ir.contains(&rv)));
         match (guard, Self::sdwa_dst(inst), inst.write(reg)) {
             // The register's new value as a float too, which its float reads take as it is.
@@ -6520,6 +6528,47 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `inst`'s float result is finite whatever its sources are, so
+    /// that reading it into a legacy multiply needs no zero guard
+    /// (`OPT_V3_SATURATE_CLEARS_RISKY`): an integer conversion (every 32-bit
+    /// integer, and every byte, is a finite float), or the middle of three
+    /// values two of which are finite constants (a median never leaves the
+    /// two values it lies between).
+    fn bounded_finite(&self, inst: &Inst) -> bool {
+        let constant = |op: &Operand| -> Option<f32> {
+            match *op {
+                Operand::Literal(bits) => Some(f32::from_bits(bits)),
+                // (the inline float sources of RDNA 2: 0.5, -0.5, 1, -1, 2, -2, 4, -4, 1/2π;
+                // every one of them is finite)
+                Operand::Const(code) => match code {
+                    240 => Some(0.5),
+                    241 => Some(-0.5),
+                    242 => Some(1.0),
+                    243 => Some(-1.0),
+                    244 => Some(2.0),
+                    245 => Some(-2.0),
+                    246 => Some(4.0),
+                    247 => Some(-4.0),
+                    248 => Some(std::f32::consts::FRAC_1_PI / 2.0),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        match inst.name() {
+            "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
+            | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => true,
+            "v_med3_f32" => {
+                let Fields::Valu(v) = &inst.fields else {
+                    return false;
+                };
+                let finite = |k: usize| v.src.get(k).and_then(&constant).is_some_and(f32::is_finite);
+                (finite(0) && finite(1)) || (finite(0) && finite(2)) || (finite(1) && finite(2))
+            }
+            _ => false,
+        }
     }
 
     fn write_i(&mut self, inst: &Inst, x: V, guard: Option<V>) -> Result<(), Why> {

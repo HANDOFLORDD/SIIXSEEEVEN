@@ -282,6 +282,7 @@ pub fn opt_v3() -> bool {
 pub(crate) const OPT_V3_HOIST_HANDLES: u32 = 1 << 0;            // 0x01
 pub(crate) const OPT_V3_ELIDE_PROVEN_CLAMPS: u32 = 1 << 1;     // 0x02
 pub(crate) const OPT_V3_COALESCE_T252_AND_OVERLAP: u32 = 1 << 2; // 0x04
+pub(crate) const OPT_V3_SATURATE_CLEARS_RISKY: u32 = 1 << 3;   // 0x08
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
