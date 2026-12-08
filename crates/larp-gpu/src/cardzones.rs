@@ -127,6 +127,39 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// The two report lists' lengths: the heaviest kinds of work a frame, and the
+/// heaviest draws by their last stage's program. `LARP_CARD_TIMES_TOP`, read
+/// once and clamped `1..=500`, scales both (the last-stage list is at least
+/// thirty); unset or invalid leaves the forty and thirty of the original
+/// report. A Top-100 window is what the GPU X-Ray needs to see past the
+/// unattributed tail.
+fn card_times_top() -> (usize, usize) {
+    static TOP: OnceLock<Option<usize>> = OnceLock::new();
+    let set = *TOP.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES_TOP").ok().and_then(|raw| parse_card_times_top(&raw))
+    });
+    top_counts(set)
+}
+
+/// [`card_times_top`]'s lists for an explicit setting (`None`: unset).
+fn top_counts(set: Option<usize>) -> (usize, usize) {
+    match set {
+        Some(top) => (top, top.max(30)),
+        None => (40, 30),
+    }
+}
+
+/// `LARP_CARD_TIMES_TOP`'s value: a count, clamped `1..=500`; `None` if it is
+/// not a number.
+fn parse_card_times_top(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => usize::from_str_radix(hex, 16).ok()?,
+        None => s.parse::<usize>().ok()?,
+    };
+    Some(n.clamp(1, 500))
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -1021,22 +1054,28 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+    let (top_heaviest, top_last_stage) = card_times_top();
+    let heaviest: Vec<String> = all
+        .iter()
+        .take(top_heaviest)
+        .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+        .collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> =
+        last_stage.iter().take(top_last_stage).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
-         program where there is one), the heaviest thirty of {} as ms a frame: {}",
+         program where there is one), the heaviest {} of {} as ms a frame: {}",
         queues[0].0,
         queues[0].1,
         queues[1].0,
         queues[1].1,
         FULL.swap(0, Ordering::Relaxed) as f64 / frames,
         heaviest.join("; "),
+        top_last_stage,
         last_stage.len(),
         draws.join("; ")
     );
@@ -1100,8 +1139,27 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{AFTER_UPSCALER, START};
+    use super::{AFTER_UPSCALER, START, parse_card_times_top, top_counts};
     use crate::ffx::Library;
+
+    /// `LARP_CARD_TIMES_TOP` reads once, clamps `1..=500`, and scales both
+    /// report lists; unset or invalid leaves the original 40 and 30.
+    #[test]
+    fn card_times_top_is_clamped_and_unset_keeps_the_report() {
+        assert_eq!(parse_card_times_top("120"), Some(120));
+        assert_eq!(parse_card_times_top(" 120 "), Some(120));
+        assert_eq!(parse_card_times_top("0x40"), Some(64));
+        assert_eq!(parse_card_times_top("0"), Some(1));
+        assert_eq!(parse_card_times_top("9999"), Some(500));
+        assert_eq!(parse_card_times_top("off"), None);
+        assert_eq!(parse_card_times_top(""), None);
+
+        assert_eq!(top_counts(None), (40, 30), "unset keeps the original report");
+        assert_eq!(top_counts(Some(120)), (120, 120));
+        assert_eq!(top_counts(Some(40)), (40, 40));
+        assert_eq!(top_counts(Some(12)), (12, 30), "the last-stage list never shrinks below thirty");
+        assert_eq!(top_counts(Some(500)), (500, 500));
+    }
 
     /// The card's time is summed by a mark's name: two kinds of work under
     /// one name are one row, and a name changed changes the rows a report
