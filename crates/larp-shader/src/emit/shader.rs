@@ -332,6 +332,10 @@ pub(crate) struct Shader {
     /// Immediate sampler handles made in the entry block, by register and
     /// whether the sampler compares (`OPT_V3_HOIST_HANDLES`).
     sampler_handles: Vec<(u32, bool, V)>,
+    /// Slots of host-written [`SLOT_TABLES`] words, which the host keeps
+    /// within its view heap: the heap handle need not clamp them
+    /// (`OPT_V3_ELIDE_PROVEN_CLAMPS`).
+    listed_slots: Vec<V>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -423,6 +427,7 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             sampler_handles: Vec::new(),
+            listed_slots: Vec::new(),
             flags: 0,
             ordered_views: false,
             threads: None,
@@ -725,8 +730,19 @@ impl Shader {
         )
     }
 
-    /// A descriptor heap handle, annotated with `props`; `nonuniform` when
-    /// the index may differ between lanes (`NonUniformResourceIndex`).
+    /// Records `v` as the slot a host-written [`SLOT_TABLES`] word names
+    /// (the word itself, or the choice of the heap's view and the word's
+    /// masked slot): [`Self::heap_handle`] leaves it unclamped under
+    /// `OPT_V3_ELIDE_PROVEN_CLAMPS`, which the host's own slots make exact
+    /// (`larp-gpu`'s `descriptor/host.rs`: every slot it hands out is at or
+    /// below the heap's null slot, the limit the clamp would apply).
+    pub fn note_listed_slot(&mut self, v: V) {
+        self.listed_slots.push(v);
+    }
+
+    /// The handle of a view or sampler read from the view heap, annotated
+    /// with `props`; `nonuniform` when the index may differ between lanes
+    /// (`NonUniformResourceIndex`).
     pub fn heap_handle(
         &mut self,
         block: usize,
@@ -737,8 +753,17 @@ impl Shader {
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        // (A slot the host wrote into a table's list ([`SLOT_TABLES`]) is
+        // already within the heap: the heap's null slot is past every slot
+        // the host hands out, the lists' included, so the clamp the host's
+        // limit asks for can never change it
+        // (`OPT_V3_ELIDE_PROVEN_CLAMPS`).)
+        let proven = !sampler
+            && limit != 0
+            && super::opt_v3_bit(super::OPT_V3_ELIDE_PROVEN_CLAMPS)
+            && self.listed_slots.contains(&index);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let index = if !sampler && limit != 0 && !proven {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);

@@ -280,6 +280,7 @@ pub fn opt_v3() -> bool {
 
 /// [`opt_v3`]'s passes, one bit each under `LARP_SHADER_OPT_V3_MASK`.
 pub(crate) const OPT_V3_HOIST_HANDLES: u32 = 1 << 0;            // 0x01
+pub(crate) const OPT_V3_ELIDE_PROVEN_CLAMPS: u32 = 1 << 1;     // 0x02
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;

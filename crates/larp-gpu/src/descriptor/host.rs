@@ -4420,6 +4420,28 @@ mod tests {
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
     }
 
+    /// The slots a view heap hands out all lie within the heap, below its
+    /// null slot: the translated shader relies on it (`OPT_V3_ELIDE_PROVEN_CLAMPS`
+    /// leaves a table word's slot unclamped, and the host's limit is
+    /// `views - 1`, the last slot before the null one). Also what the
+    /// translator reads of the layout (`heap_view_slot`, the raw view of
+    /// title memory, is the first slot after the title's).
+    #[test]
+    fn every_host_view_slot_lies_below_the_heaps_null_slot() {
+        for views in [PORTABLE_VIEWS, UNCAPPED_VIEWS] {
+            let end = title_end(views);
+            // The slot at `end` is the title's null slot; the heap's own null
+            // slot is the last one.
+            let heap_view = end + 1;
+            assert!(heap_view < views - 1, "the title's slots and the heap view fit: {views}");
+            let last_single = end + SINGLES;
+            let last_staged = end + SINGLES + STAGED;
+            assert!(last_single < views - 1, "the single slots fit: {views}");
+            assert_eq!(last_staged, views - 2, "the staged views end before the null slot: {views}");
+        }
+        assert_eq!(title_end(PORTABLE_VIEWS), 606_782, "the retail numbers the dumps show");
+    }
+
     /// A null unordered buffer view is of the kind the view it stands for
     /// would have been made: raw for a raw or structured view (made raw on
     /// the host, and read through raw handles), typed for a typed one. A

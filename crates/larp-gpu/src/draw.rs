@@ -7750,6 +7750,16 @@ unsafe fn write_table_words(
             "table slot {w:#x} exceeds TABLE_SLOT_MASK ({:#x})",
             larp_shader::emit::TABLE_SLOT_MASK,
         );
+        // A translated shader leaves the slot of a table word unclamped
+        // (`LARP_SHADER_OPT_V3`'s proven clamps): every slot the host hands
+        // out is below the heap's null slot, which is the clamp's limit
+        // (`descriptor::host::probe_view_limit`). The limit is 0 until a host
+        // view heap is probed (the offline `larp translate`).
+        let limit = larp_shader::emit::view_heap_limit();
+        debug_assert!(
+            limit == 0 || w <= limit,
+            "table slot {w:#x} is at or past the host view heap's null slot ({limit:#x})",
+        );
         let shift = shifts
             .get(w as usize)
             .map_or(0u32, |s| u32::from(s.load(Ordering::Relaxed)) & 0xC);

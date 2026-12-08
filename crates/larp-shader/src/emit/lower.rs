@@ -9790,7 +9790,13 @@ impl<'a> Lower<'a> {
             self.note_slot(src);
             if self.through_tables(src, false) {
                 let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
-                return self.s.m.bin(self.cur, Bin::And, index, mask);
+                let slot = self.s.m.bin(self.cur, Bin::And, index, mask);
+                // The host wrote the word's slot within its view heap: the
+                // heap handle need not clamp it (`OPT_V3_ELIDE_PROVEN_CLAMPS`).
+                if super::opt_v3_bit(super::OPT_V3_ELIDE_PROVEN_CLAMPS) {
+                    self.s.note_listed_slot(slot);
+                }
+                return slot;
             }
             return index;
         }
@@ -9872,6 +9878,11 @@ impl<'a> Lower<'a> {
         let slot_mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
         let clean = self.s.m.bin(c, Bin::And, entry, slot_mask);
         let slot = self.s.m.select(c, in_heap, heap_view, clean);
+        // The host wrote both choices within its view heap: no clamp can
+        // change the slot (`OPT_V3_ELIDE_PROVEN_CLAMPS`).
+        if super::opt_v3_bit(super::OPT_V3_ELIDE_PROVEN_CLAMPS) {
+            self.s.note_listed_slot(slot);
+        }
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
