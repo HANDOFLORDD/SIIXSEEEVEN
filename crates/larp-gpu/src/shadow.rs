@@ -2045,7 +2045,12 @@ impl Shadow {
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
             crate::ownedslab::attach(&buffer, placed);
             if needs_zero {
-                needs_zero_bytes = size;
+                // The title's bytes, not the placement's 64 KiB padding: the
+                // padding lies past `len`, is in no view the title makes and
+                // is read by nothing (zeroing it was a copy of up to 64 KiB a
+                // reused copy, over the copy queue, and the graphics queue
+                // waited for that queue behind it: Cycle 11's jitter).
+                needs_zero_bytes = len;
             }
             Some(buffer)
         });
@@ -2225,7 +2230,9 @@ impl Shadow {
                     .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
                 crate::ownedslab::attach(&buffer, placed);
                 if needs_zero {
-                    needs_zero_bytes = size;
+                    // The title's bytes, not the placement's padding (as
+                    // `owned_copy` says).
+                    needs_zero_bytes = len;
                 }
                 Some(buffer)
             })

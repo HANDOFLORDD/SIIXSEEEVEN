@@ -344,22 +344,47 @@ fn place_in<H: Clone + Send>(
 
 static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
 
-/// `LARP_SLAB_FREELIST` (default on): a freed range in an owned slab heap is
+/// `LARP_SLAB_FREELIST` (default off): a freed range in an owned slab heap is
 /// reused (zeroed on the GPU first); off, the heap is only ever placed in
-/// forward, as before the free list, for the A/B. `0`, `off`, `false` or `no`
-/// turn it off.
+/// forward, as before the free list. `1`, `on`, `true` or `yes` turn it on.
+///
+/// Off by default since Cycle 11: with it on, every reused range was zeroed
+/// over the copy queue and the graphics queue was told to wait for that queue
+/// (`Host::behind_copies`), which spiked frame-to-frame jitter from 2.1 ms to
+/// 10.3 ms and doubled the copy queue's stalls in the A/B (the memory win,
+/// −1,966 MB, is the host lists' pooling and the allocators' trimming, which
+/// stay). The fix in this commit (the padding tail is no longer zeroed)
+/// needs its own A/B before the switch goes back on by default.
 fn parse_slab_freelist(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    let Some(value) = value else { return false };
+    let word = value.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "" | "0" | "off" | "false" | "no" => false,
+        _ => {
+            tracing::warn!(
+                value = %value,
+                "LARP_SLAB_FREELIST: not a switch word, read as off; use 1 or 0"
+            );
+            false
+        }
+    }
 }
 
 fn slab_freelist() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SLAB_FREELIST.with(std::cell::Cell::get) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_slab_freelist(std::env::var("LARP_SLAB_FREELIST").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`slab_freelist`] for one test: the switch is off by default, and the
+    /// free list's tests need it on.
+    static TEST_SLAB_FREELIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A heap, offset in it, whether the range was reused and must be zeroed on
@@ -549,14 +574,29 @@ fn make() -> Option<ID3D12Heap> {
 mod tests {
     use super::*;
 
-    /// `LARP_SLAB_FREELIST` is on unless the launch says off.
+    /// `LARP_SLAB_FREELIST` is off unless the launch asks for it.
     #[test]
-    fn the_slab_freelist_switch_is_on_unless_it_is_asked_off() {
-        for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
-            assert!(parse_slab_freelist(on), "{on:?} keeps the free list on");
+    fn the_slab_freelist_switch_is_off_unless_it_is_asked_on() {
+        for off in [None, Some(""), Some("   "), Some("0"), Some("off"), Some("False"), Some(" NO "), Some("2")] {
+            assert!(!parse_slab_freelist(off), "{off:?} leaves the free list off");
         }
-        for off in ["0", "off", "False", " NO "] {
-            assert!(!parse_slab_freelist(Some(off)), "{off:?} turns it off");
+        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(parse_slab_freelist(on), "{on:?} turns the free list on");
+        }
+    }
+
+    /// The free list on for one test: the switch is off by default now.
+    struct FreeList(Option<bool>);
+
+    impl FreeList {
+        fn on() -> FreeList {
+            FreeList(TEST_SLAB_FREELIST.replace(Some(true)))
+        }
+    }
+
+    impl Drop for FreeList {
+        fn drop(&mut self) {
+            TEST_SLAB_FREELIST.set(self.0);
         }
     }
 
@@ -628,6 +668,7 @@ mod tests {
 
     #[test]
     fn freed_ranges_coalesce_and_reuse_with_needs_zero_and_trim_excess_empty_heaps() {
+        let _free = FreeList::on();
         let c = counts();
         let slabs = TestSlabs::<u32>::new(c);
         let mut next_heap = 1u32;
@@ -681,6 +722,7 @@ mod tests {
     /// heap being filled. Returns the copies placed, those left to commit,
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+        let _free = FreeList::on();
         let c = counts();
         let slabs = TestSlabs::<u32>::new(c);
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
