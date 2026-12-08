@@ -789,7 +789,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
-/// 147 MB of RAM resident â€” commit charge is not the resource that ran
+/// 147 MB of RAM resident Ã¢â‚¬â€ commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1201,7 +1201,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free â€”
+/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free Ã¢â‚¬â€
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
@@ -7593,6 +7593,7 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
+                crate::submits::record_list(crate::submits::Why::Readback);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7699,6 +7700,7 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
+                crate::submits::record_list(crate::submits::Why::Readback);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8093,6 +8095,7 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
+                    crate::submits::record_list(crate::submits::Why::TextureUpload);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8213,7 +8216,7 @@ impl Host {
             arenas: Vec<usize>,
         }
         impl MipRecorder {
-            /// Records `ops` onto `list` — one barrier call per run of uploads
+            /// Records `ops` onto `list` â€” one barrier call per run of uploads
             /// when [`crate::mips::batch_mip_barriers`] is on, one per op when
             /// it is off.
             ///
@@ -8452,6 +8455,7 @@ impl Host {
                 }
                 batch.rest(&list);
                 crate::cardzones::layer_close(&list);
+                crate::submits::record_list(crate::submits::Why::MipCopy);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8565,6 +8569,7 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
+                crate::submits::record_list(crate::submits::Why::TextureUpload);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8975,6 +8980,7 @@ impl Host {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
+                    crate::submits::record_list(crate::submits::Why::CopyBack);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -9819,6 +9825,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::submits::record_list(crate::submits::Why::CopyBack);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -9864,9 +9871,12 @@ impl Host {
     }
 
     /// Runs closed lists and waits for them, and with [`late`] for
-    /// everything sent to the card before them, which is settled first.
-    pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+    /// everything sent to the card before them, which is settled first: for a
+    /// submission whose reason the frame's counters name (`crate::submits`),
+    /// the title's own lists, a ray-tracing build or one of the layer's own
+    /// looks.
+    pub(crate) fn execute_why(&self, runs: &[&HostList], why: crate::submits::Why) {
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], why);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10066,6 +10076,9 @@ impl Host {
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
+            // Each group is a submission of its own on the queue, split off
+            // at a bottom-of-pipe write the card may wait for.
+            crate::submits::record(crate::submits::Why::ComputeSplit);
             start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
@@ -10348,7 +10361,23 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+    /// [`Host::execute_why`] with [`late`]: the host lists `lists`, taken
+    /// from the title's, go to the card in `order` on host queue `queue`
+    /// (`crate::queues`), behind the flights whose fence values `after`
+    /// names per host queue (the title's value waits before them met by
+    /// those flights' bottom-of-pipe writes), and are not waited for.
+    /// They join the line of flights and are settled, with the others in
+    /// the air, at the next point where what they do can be observed
+    /// ([`late`] lists those points); their host lists are reset and kept
+    /// for reuse then, as a queue does for the lists it ran.
+    pub(crate) fn execute_late_why(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        why: crate::submits::Why,
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -10358,7 +10387,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, after, why)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -10444,7 +10473,9 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
+        let Some((submitted, sent)) =
+            self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], crate::submits::Why::CopyBack)
+        else {
             return 0;
         };
         let number = sent.number;
@@ -10523,8 +10554,20 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        why: crate::submits::Why,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        // The frame's counters (`crate::submits`): one submission, its lists
+        // counted below, its reason as the caller named it (a compute-queue
+        // submission is a split of the frame's work whatever the caller's
+        // own reason was).
+        let counted = crate::submits::counting();
+        let why = if counted && queue == crate::queues::COMPUTE {
+            crate::submits::Why::ComputeSplit
+        } else {
+            why
+        };
+        crate::submits::record(why);
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -10952,6 +10995,7 @@ impl Host {
         } else {
             None
         };
+        crate::submits::record_lists(lists.len());
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -15711,7 +15755,7 @@ impl Host {
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    self.execute_why(&[copy], crate::submits::Why::CopyBack);
                     0
                 }
             };
@@ -17712,7 +17756,7 @@ mod uav_barrier_tests {
         unsafe { std::mem::transmute_copy(&uav.pResource) }
     }
 
-    /// A UAV barrier names the resource itself — the COM pointer — and not
+    /// A UAV barrier names the resource itself â€” the COM pointer â€” and not
     /// the address of the reference it was handed: that one D3D12 refuses
     /// with `E_INVALIDARG` when the list is closed, which is what the first
     /// readback upload list did.

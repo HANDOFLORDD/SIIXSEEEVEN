@@ -1043,6 +1043,9 @@ pub(crate) fn report() {
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    // One line every five seconds: why the host's command lists went out, and
+    // the side work they carried (`crate::submits`).
+    crate::submits::report(frames);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

@@ -591,7 +591,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     }
     list.keep(&scratch);
     list.close();
-    host.execute(&[&list]);
+    host.execute_why(&[&list], crate::submits::Why::RtBuild);
     Some(structure)
 }
 

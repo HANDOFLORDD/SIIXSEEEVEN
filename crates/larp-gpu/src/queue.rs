@@ -317,13 +317,19 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        host.execute_late_why(
+            taken,
+            order,
+            crate::queues::for_kind(queue(this).kind),
+            [0; 2],
+            crate::submits::Why::TitleBoundary,
+        );
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
-        host.execute(&now);
+        host.execute_why(&now, crate::submits::Why::TitleBoundary);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -472,7 +478,13 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            host.execute_late_why(
+                                lists,
+                                order,
+                                crate::queues::for_kind(kind),
+                                after,
+                                crate::submits::Why::TitleBoundary,
+                            );
                         } else {
                             let _ = after;
                             let ran = {
@@ -480,7 +492,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute(&runs);
+                                        host.execute_why(&runs, crate::submits::Why::TitleBoundary);
                                         true
                                     }
                                     None => false,
@@ -805,7 +817,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
-        host.execute(&host_lists);
+        host.execute_why(&host_lists, crate::submits::Why::TitleBoundary);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.

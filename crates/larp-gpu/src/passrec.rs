@@ -1525,7 +1525,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             offset += r.1;
         }
         s.list.close();
-        host.execute(&[&s.list]);
+        host.execute_why(&[&s.list], crate::submits::Why::Other);
         let mut data = std::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: offset as usize };
         // SAFETY: the list was waited for; the mapping spans its copies.

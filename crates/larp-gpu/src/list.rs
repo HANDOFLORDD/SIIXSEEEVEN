@@ -1974,6 +1974,9 @@ extern "system" fn clear_uav_uint(
         unsafe {
             list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, host_res, values, rects);
         }
+        if crate::submits::counting() {
+            CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     });
 }
 
@@ -1991,6 +1994,9 @@ extern "system" fn clear_uav_float(
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
             list.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, host_res, values, rects);
+        }
+        if crate::submits::counting() {
+            CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
 }
@@ -2119,6 +2125,22 @@ fn discard_resource_on() -> bool {
     *ON.get_or_init(|| parse_discard_resource(std::env::var("LARP_DISCARD_RESOURCE").ok().as_deref()))
 }
 
+/// `DiscardResource` calls and `ClearUnorderedAccessView*` calls recorded on
+/// host lists since the start, monotonic (`LARP_CARD_TIMES` /
+/// `LARP_SPIKE_TRACE_MS`).
+static DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The `DiscardResource` calls recorded, monotonic.
+pub(crate) fn discard_calls() -> u64 {
+    DISCARDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The `ClearUnorderedAccessView*` calls recorded, monotonic.
+pub(crate) fn clear_uav_calls() -> u64 {
+    CLEARS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`discard_resource_on`] for one launch value: `0`, `off`, `false` or `no`
 /// turn the fast path off, and anything else (or nothing at all) leaves it on.
 fn parse_discard_resource(raw: Option<&str>) -> bool {
@@ -2192,6 +2214,9 @@ extern "system" fn discard_resource(
                 });
                 // SAFETY: an open list, a live discardable texture with target subresources in a writable layout, and validated region.
                 unsafe { list.list.DiscardResource(&copy.texture, sub_region.as_ref().map(std::ptr::from_ref)) };
+                if crate::submits::counting() {
+                    DISCARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             DiscardStep::Barriers(subs) => {
                 crate::barriers::discard_textures_with_layouts(list, &copy.texture, &subs);

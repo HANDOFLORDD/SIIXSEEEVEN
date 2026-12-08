@@ -1162,7 +1162,7 @@ fn dump_one(
     };
     let (read, stencil) = read;
     list.close();
-    host.execute(&[&list]);
+    host.execute_why(&[&list], crate::submits::Why::Other);
     if let Some((buffer, footprint)) = stencil {
         stencil_values(&buffer, &footprint, frame, resource);
     }

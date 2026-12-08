@@ -1,13 +1,17 @@
 //! Three-frame spike autopsy (`LARP_SPIKE_TRACE_MS`).
 //!
-//! When the variable holds a threshold in milliseconds (1 or more, `80`
-//! recommended) the last three frames' counters are kept in memory, and a
-//! presented frame that took at least that long logs the three of them
-//! (`N-2`, `N-1`, `N`) as one `[SPIKE]` line each, oldest first, sharing a
-//! spike id. That is the per-frame autopsy the five-second log lines cannot
-//! give: which of preparing, submitting, waiting for the card, presenting,
-//! frame generation's pacer, mips, copies, heap creation, draws or
-//! DirectStorage was high in the frames around a 200-350 ms hitch.
+//! When the variable holds a threshold in milliseconds (1 or more; `80` for
+//! the 200-350 ms hitches, `40`-`50` for frame-to-frame micro-stutters) the
+//! last three frames' counters are kept in memory, and a presented frame that
+//! took at least that long logs the three of them (`N-2`, `N-1`, `N`) as one
+//! `[SPIKE]` line each, oldest first, sharing a spike id. That is the
+//! per-frame autopsy the five-second log lines cannot give: which of
+//! preparing, submitting, waiting for the card, presenting, frame generation's
+//! pacer, mips, copies, heap creation, draws or DirectStorage was high in the
+//! frames around a hitch, beside the side work a micro-stutter comes from: the
+//! frame gap itself, owned-slab ranges zeroed on the GPU, `DiscardResource`
+//! and `ClearUnorderedAccessView*` calls, and the host command lists handed
+//! to the queues.
 //!
 //! When the variable is unset, `0`, `off` or unreadable, or every frame stays
 //! under the threshold, nothing is written and nothing is allocated: every
@@ -86,6 +90,12 @@ static COPY_LISTS: AtomicU64 = AtomicU64::new(0);
 /// A frame's heaps created.
 static HEAP_CREATES: AtomicU64 = AtomicU64::new(0);
 
+/// The copy-queue lists handed over since the start, monotonic (the frame's
+/// figures are their difference, and `crate::submits` reads the total too).
+pub(crate) fn copy_lists_total() -> u64 {
+    COPY_LISTS.load(Ordering::Relaxed)
+}
+
 /// Adds `us` to the frame's preparing time.
 #[inline]
 pub(crate) fn record_cpu_prep_us(us: u64) {
@@ -163,7 +173,7 @@ pub(crate) fn record_heap_create() {
 pub(crate) struct FrameSnap {
     /// The title's frame index at its present.
     pub frame_idx: u64,
-    /// The time between it and the frame before.
+    /// The time between it and the frame before: the frame gap.
     pub total_us: u64,
     pub cpu_prep_us: u64,
     pub submit_us: u64,
@@ -178,6 +188,16 @@ pub(crate) struct FrameSnap {
     pub draws: u64,
     /// DirectStorage requests waiting or running when the frame was counted.
     pub dstorage: u64,
+    /// Owned-slab ranges reused and zeroed on the GPU in the frame, and their
+    /// bytes.
+    pub slab_zeros: u64,
+    pub slab_zero_bytes: u64,
+    /// `DiscardResource` calls recorded in the frame.
+    pub discard_calls: u64,
+    /// `ClearUnorderedAccessView*` calls recorded in the frame.
+    pub clear_uav_calls: u64,
+    /// Host command lists handed to a queue in the frame.
+    pub host_lists: u64,
 }
 
 /// The nine accumulators' monotonic totals and the draws counted, as they
@@ -194,11 +214,17 @@ struct Totals {
     copy_lists: u64,
     heap_creates: u64,
     draws: u64,
+    slab_zeros: u64,
+    slab_zero_bytes: u64,
+    discard_calls: u64,
+    clear_uav_calls: u64,
+    host_lists: u64,
 }
 
 impl Totals {
     /// The counters as they are now, with `draws` the title's draw count.
     fn read(draws: u64) -> Totals {
+        let (slab_zeros, slab_zero_bytes) = crate::ownedslab::zero_totals();
         Totals {
             cpu_prep_us: CPU_PREP_US.load(Ordering::Relaxed),
             submit_us: SUBMIT_US.load(Ordering::Relaxed),
@@ -210,6 +236,11 @@ impl Totals {
             copy_lists: COPY_LISTS.load(Ordering::Relaxed),
             heap_creates: HEAP_CREATES.load(Ordering::Relaxed),
             draws,
+            slab_zeros,
+            slab_zero_bytes,
+            discard_calls: crate::list::discard_calls(),
+            clear_uav_calls: crate::list::clear_uav_calls(),
+            host_lists: crate::submits::totals().host_lists,
         }
     }
 
@@ -229,6 +260,11 @@ impl Totals {
             heap_creates: now.heap_creates.saturating_sub(self.heap_creates),
             draws: now.draws.saturating_sub(self.draws),
             dstorage: larp_core::DSTORAGE_PENDING.load(Ordering::Relaxed) as u64,
+            slab_zeros: now.slab_zeros.saturating_sub(self.slab_zeros),
+            slab_zero_bytes: now.slab_zero_bytes.saturating_sub(self.slab_zero_bytes),
+            discard_calls: now.discard_calls.saturating_sub(self.discard_calls),
+            clear_uav_calls: now.clear_uav_calls.saturating_sub(self.clear_uav_calls),
+            host_lists: now.host_lists.saturating_sub(self.host_lists),
         }
     }
 }
@@ -237,11 +273,16 @@ impl Totals {
 ///
 /// The exact shape `parse-bench.ps1` reads:
 /// `[SPIKE] id=<n> role=<N-2|N-1|N> frame_idx=<n> total_ms=<f> … dstorage=<n>`.
+/// The figures of the micro-stutter work follow `dstorage`: the frame gap,
+/// the owned-slab ranges zeroed on the GPU, the discard and clear calls and
+/// the host lists handed out (keys added after the ones above, so an older
+/// reader still matches its prefix).
 fn format_spike_line(id: u64, role: &str, frame: &FrameSnap) -> String {
     format!(
         "[SPIKE] id={id} role={role} frame_idx={} total_ms={:.1} cpu_prep_ms={:.1} submit_ms={:.1} \
          gpu_wait_ms={:.1} present_ms={:.1} fg_wait_ms={:.1} mips_ms={:.1} copy_mb={:.2} copy_lists={} \
-         heap_creates={} draws={} dstorage={}",
+         heap_creates={} draws={} dstorage={} frame_gap_ms={:.1} slab_zeros={} slab_zero_kib={:.1} \
+         discard_calls={} clear_uav_calls={} host_lists={}",
         frame.frame_idx,
         frame.total_us as f64 / 1e3,
         frame.cpu_prep_us as f64 / 1e3,
@@ -255,6 +296,12 @@ fn format_spike_line(id: u64, role: &str, frame: &FrameSnap) -> String {
         frame.heap_creates,
         frame.draws,
         frame.dstorage,
+        frame.total_us as f64 / 1e3,
+        frame.slab_zeros,
+        frame.slab_zero_bytes as f64 / 1024.0,
+        frame.discard_calls,
+        frame.clear_uav_calls,
+        frame.host_lists,
     )
 }
 
@@ -443,19 +490,24 @@ mod tests {
             heap_creates: 2,
             draws: 6_842,
             dstorage: 11,
+            slab_zeros: 5,
+            slab_zero_bytes: 2_048,
+            discard_calls: 7,
+            clear_uav_calls: 4,
+            host_lists: 9,
         };
         let line = format_spike_line(42, "N", &snap);
-        let pattern = r"^\[SPIKE\] id=42 role=N frame_idx=7123 total_ms=214\.6 cpu_prep_ms=41\.2 submit_ms=2\.5 gpu_wait_ms=61\.0 present_ms=18\.4 fg_wait_ms=33\.0 mips_ms=4\.2 copy_mb=12\.35 copy_lists=3 heap_creates=2 draws=6842 dstorage=11$";
-        assert!(regex_like_matches(&pattern, &line), "line was: {line}");
+        assert!(regex_like_matches(&line), "line was: {line}");
     }
 
     /// The line checked against the shape `parse-bench.ps1` reads, without a
     /// regex crate: the exact prefix, the ordered keys and the decimal
     /// points.
-    fn regex_like_matches(_pattern: &str, line: &str) -> bool {
+    fn regex_like_matches(line: &str) -> bool {
         let expected = "[SPIKE] id=42 role=N frame_idx=7123 total_ms=214.6 cpu_prep_ms=41.2 submit_ms=2.5 \
                         gpu_wait_ms=61.0 present_ms=18.4 fg_wait_ms=33.0 mips_ms=4.2 copy_mb=12.35 copy_lists=3 \
-                        heap_creates=2 draws=6842 dstorage=11";
+                        heap_creates=2 draws=6842 dstorage=11 frame_gap_ms=214.6 slab_zeros=5 slab_zero_kib=2.0 \
+                        discard_calls=7 clear_uav_calls=4 host_lists=9";
         let folded = line.split_whitespace().collect::<Vec<_>>().join(" ");
         folded == expected.split_whitespace().collect::<Vec<_>>().join(" ")
     }

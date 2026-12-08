@@ -454,6 +454,15 @@ static ZERO_QUEUE: Mutex<Vec<(ID3D12Resource, u64, u64)>> = Mutex::new(Vec::new(
 static HAS_ZEROS: AtomicBool = AtomicBool::new(false);
 static ZERO_SOURCE: OnceLock<ID3D12Resource> = OnceLock::new();
 
+/// Reused ranges queued for GPU zeroing since the start, and their bytes
+/// (monotonic; `LARP_CARD_TIMES` / `LARP_SPIKE_TRACE_MS`).
+static ZEROS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The ranges queued for zeroing and their bytes, monotonic.
+pub(crate) fn zero_totals() -> (u64, u64) {
+    (ZEROS[0].load(Relaxed), ZEROS[1].load(Relaxed))
+}
+
 fn zero_source() -> Option<&'static ID3D12Resource> {
     if let Some(buf) = ZERO_SOURCE.get() {
         return Some(buf);
@@ -472,6 +481,10 @@ fn zero_source() -> Option<&'static ID3D12Resource> {
 pub(crate) fn queue_zero_range(buffer: &ID3D12Resource, at: u64, len: u64) {
     if len == 0 {
         return;
+    }
+    if crate::submits::counting() {
+        ZEROS[0].fetch_add(1, Relaxed);
+        ZEROS[1].fetch_add(len, Relaxed);
     }
     ZERO_QUEUE
         .lock()
