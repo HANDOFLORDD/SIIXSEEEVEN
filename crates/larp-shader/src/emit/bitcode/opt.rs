@@ -6143,4 +6143,69 @@ mod opt_v2_tests {
             panic!("dxil.dll rejected the diet's module: {err}");
         }
     }
+
+    /// The typed-load fold is symmetric (`.i32` -> `.f32` too) and needs every
+    /// used lane to be a bitcast: a load whose other lane is read as a float
+    /// keeps its `.f32` type.
+    #[test]
+    fn typed_raw_load_fold_is_symmetric_and_needs_every_lane() {
+        let _g = OptGuard::set_v3(false, false, true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let m3 = s.m.i8(3);
+        let al4 = s.m.i32(4);
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+
+        // `.i32` read only as a float: becomes `.f32`.
+        let h1 = s.root_srv_handle(1);
+        let li = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h1, zero, u, m1, al4]);
+        let vi = s.m.extract(b, li, 0);
+        let vf = s.m.cast(b, Cast::Bitcast, vi, s.t.f32);
+
+        // `.f32` read only as an int: becomes `.i32`.
+        let h2 = s.root_srv_handle(2);
+        let lf = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, four, u, m1, al4]);
+        let v2f = s.m.extract(b, lf, 0);
+        let v2i = s.m.cast(b, Cast::Bitcast, v2f, s.t.i32);
+
+        // One lane bitcast, one lane read as a float: stays `.f32`.
+        let h3 = s.root_srv_handle(3);
+        let lm = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h3, zero, u, m3, al4]);
+        let lm0 = s.m.extract(b, lm, 0);
+        let lm0i = s.m.cast(b, Cast::Bitcast, lm0, s.t.i32);
+        let lm1 = s.m.extract(b, lm, 1);
+        let msum = s.m.bin(b, Bin::Add, lm1, lm1);
+        let mbits = s.m.cast(b, Cast::Bitcast, msum, s.t.i32);
+
+        let fsum = s.m.bin(b, Bin::Add, vf, vf);
+        let fbits = s.m.cast(b, Cast::Bitcast, fsum, s.t.i32);
+        let lanes = s.m.bin(b, Bin::Add, lm0i, mbits);
+        let ints = s.m.bin(b, Bin::Add, v2i, lanes);
+        let total = s.m.bin(b, Bin::Add, fbits, ints);
+        let uav = s.root_uav_handle(0);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, total, u, u, u, m1, al4]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        assert_eq!(count_calls(&s.m, "dx.op.rawBufferLoad.f32").len(), 2, "the i32->f32 fold and the mixed load");
+        assert_eq!(count_calls(&s.m, "dx.op.rawBufferLoad.i32").len(), 1, "the f32->i32 fold");
+        let masks = |name: &str, handle: V| -> Vec<u64> {
+            count_calls(&s.m, name)
+                .into_iter()
+                .filter_map(|id| match &s.m.insts[id as usize].op {
+                    Op::Call(_, args) if args[1] == handle => s.m.int_k(args[4]).map(|(_, k)| k),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(masks("dx.op.rawBufferLoad.f32", h1), vec![1], "the .i32 load became .f32");
+        assert_eq!(masks("dx.op.rawBufferLoad.i32", h2), vec![1], "the .f32 load became .i32");
+        assert_eq!(masks("dx.op.rawBufferLoad.f32", h3), vec![3], "the mixed-lane load keeps .f32");
+    }
 }
