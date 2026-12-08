@@ -85,6 +85,17 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
         // run with it on must never be served the strict translations of a run with
         // it off (or of another bitmask).
         hash.update(&fast_bits.to_le_bytes());
+        // The structural shader optimizer (`LARP_SHADER_OPT_V2`): only when it is
+        // on do its mask (and the legacy-multiply lowering it can enable) change
+        // the translation, so only then is it part of the key. With it off (the
+        // default) nothing is added here: the key is the one it had before the
+        // optimizer was ported, and the older cache stays warm.
+        hash_opt_v2(
+            &mut hash,
+            larp_shader::emit::opt_v2(),
+            larp_shader::emit::opt_v2_mask(),
+            larp_shader::emit::fast_legacy_mul(),
+        );
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -99,6 +110,23 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
+    }
+}
+
+/// [`build_hash`]'s structural-optimizer section: nothing at all with the
+/// optimizer off, so a run that boots without `LARP_SHADER_OPT_V2` keeps the
+/// exact key it had before the optimizer was ported; its mask (and whether the
+/// legacy-multiply lowering is enabled) with it on, so every mask has its own
+/// translations.
+fn hash_opt_v2(hash: &mut blake3::Hasher, on: bool, mask: u32, legacy_mul: bool) {
+    if on {
+        hash.update(b"shader-opt-v2");
+        hash.update(&mask.to_le_bytes());
+        hash.update(&[u8::from(legacy_mul)]);
+    } else if legacy_mul {
+        // (The legacy-multiply lowering can run on its own; its runs must not
+        // be served the strict translations.)
+        hash.update(b"shader-fast-legacy-mul");
     }
 }
 
@@ -477,7 +505,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
 
 #[cfg(test)]
 mod fast_shader_tests {
-    use super::build_hash;
+    use super::{build_hash, hash_opt_v2};
 
     /// `LARP_FAST_SHADER` bitmask for bitmask: a run with the pass on (or on another
     /// mask, for a bisect) gets its own shader cache, never the strict translations.
@@ -488,5 +516,29 @@ mod fast_shader_tests {
             assert_ne!(build_hash(0), build_hash(bits), "bits {bits} must have its own cache");
         }
         assert_ne!(build_hash(1), build_hash(2), "a single-transform bisect is isolated too");
+    }
+
+    /// With `LARP_SHADER_OPT_V2` off (the default), the optimizer adds nothing to
+    /// the key: the key is exactly the one it had before the optimizer was ported,
+    /// so the older cache is reused. When it is on, its mask is part of the key.
+    #[test]
+    fn the_structural_optimizer_is_out_of_the_key_until_it_is_on() {
+        let mut off = blake3::Hasher::new();
+        hash_opt_v2(&mut off, false, 0x73, false);
+        assert_eq!(off.finalize(), blake3::hash(b""), "off adds nothing at all");
+
+        let mut legacy = blake3::Hasher::new();
+        hash_opt_v2(&mut legacy, false, 0x73, true);
+        assert_ne!(legacy.finalize(), blake3::hash(b""), "the standalone legacy-multiply lowering is keyed");
+
+        let mut on = blake3::Hasher::new();
+        hash_opt_v2(&mut on, true, 0x73, false);
+        assert_ne!(on.finalize(), blake3::hash(b""), "on is part of the key");
+
+        let mut other_mask = blake3::Hasher::new();
+        hash_opt_v2(&mut other_mask, true, 0x7F, false);
+        assert_ne!(on.finalize(), other_mask.finalize(), "each mask has its own key");
+
+        assert!(!larp_shader::emit::opt_v2(), "the default is off");
     }
 }
