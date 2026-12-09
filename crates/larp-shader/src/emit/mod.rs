@@ -348,13 +348,17 @@ pub(crate) const OPT_V3_BITCAST_AND_SELECT_DIET: u32 = 1 << 8; // 0x100
 /// elision where the counter it holds is always zero
 /// (`lower::need_halves_counter`).
 pub(crate) const OPT_V3_CONE_SINKING: u32 = 1 << 9; // 0x200
+/// `waveReadLaneFirst` anchors of provably wave-uniform SGPR chains, so the
+/// host's scalar compiler promotes them into GA104's uniform register file
+/// (`lower::Lower::anchor_uniform_sgpr`).
+pub(crate) const OPT_V3_UNIFORM_DATAPATH: u32 = 1 << 10; // 0x400
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
 /// (The Cycle 14/15/19.3 passes stay opt-in via `LARP_SHADER_OPT_V3_MASK`.)
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
 
 /// Every [`opt_v3`] pass a mask may name.
-pub(crate) const OPT_V3_MASKABLE: u32 = 0x3FF;
+pub(crate) const OPT_V3_MASKABLE: u32 = 0x7FF;
 
 /// Whether a run with `mask` ([`opt_v3_mask`]) runs [`OPT_V3_CONE_SINKING`]:
 /// the mask under which [`sink_pressure_threshold`] translates anything, so
@@ -460,24 +464,26 @@ mod structural_switch_tests {
     }
 
     /// The default `OPT_V3_ALL` set stays `0x0F`; the Cycle 15 and 19.3 bits
-    /// widen what a mask may name to `0x3FF` without changing the default.
+    /// widen what a mask may name to `0x7FF` without changing the default.
     #[test]
     fn the_opt_v3_mask_names_every_cycle15_and_19_3_bit_but_the_default_set_is_unchanged() {
         use super::{
             OPT_V3_ALL, OPT_V3_BITCAST_AND_SELECT_DIET, OPT_V3_CLAMP_AND_VEC_LOADS,
             OPT_V3_CONE_SINKING, OPT_V3_DEDUP_HEAP_HANDLES, OPT_V3_MASKABLE,
+            OPT_V3_UNIFORM_DATAPATH,
         };
         assert_eq!(OPT_V3_ALL, 0x0F);
-        assert_eq!(OPT_V3_MASKABLE, 0x3FF);
+        assert_eq!(OPT_V3_MASKABLE, 0x7FF);
         assert_eq!(OPT_V3_DEDUP_HEAP_HANDLES, 0x40);
         assert_eq!(OPT_V3_CLAMP_AND_VEC_LOADS, 0x80);
         assert_eq!(OPT_V3_BITCAST_AND_SELECT_DIET, 0x100);
         assert_eq!(OPT_V3_CONE_SINKING, 0x200);
+        assert_eq!(OPT_V3_UNIFORM_DATAPATH, 0x400);
         assert_eq!(OPT_V3_ALL & !OPT_V3_MASKABLE, 0, "every default bit is nameable");
         assert_eq!(
             OPT_V3_MASKABLE & !OPT_V3_ALL,
-            0x3F0,
-            "the opt-in bits are Cycle 14's 0x10/0x20, Cycle 15's 0x40/0x80/0x100 and Cycle 19.3a's 0x200"
+            0x7F0,
+            "the opt-in bits are Cycle 14's 0x10/0x20, Cycle 15's 0x40/0x80/0x100 and Cycle 19.3's 0x200/0x400"
         );
     }
 }

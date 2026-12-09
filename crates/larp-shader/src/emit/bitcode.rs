@@ -753,6 +753,14 @@ impl Module {
         let V::Inst(i) = v else { return None };
         Some(&self.insts.get(i as usize)?.op)
     }
+    /// The `dx.op` a value is the result of, if it is one.
+    pub(crate) fn call_name(&self, v: V) -> Option<&str> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, _) = &self.insts.get(i as usize)?.op else {
+            return None;
+        };
+        Some(self.funcs[*f as usize].name.as_str())
+    }
     /// If `v` is `dx.op.binary.i32(40, a, b)` (`UMin(a, b)`), returns `(a, b)`.
     pub(crate) fn dx_umin_args(&self, v: V) -> Option<(V, V)> {
         let Op::Call(f, args) = self.inst_op(v)? else {

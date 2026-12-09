@@ -2675,6 +2675,25 @@ fn smem_handle_is_uniform(whole_block: bool) -> bool {
     host_nvidia() && super::opt_nvidia_uniform_handles() && whole_block
 }
 
+/// [`host_nvidia`] as a test on this thread sees it ([`TEST_HOST_NVIDIA`]),
+/// for the Cycle 19.3 passes' own switches (the host's default is the
+/// adapter's).
+fn host_is_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return nvidia;
+    }
+    host_nvidia()
+}
+
+/// `LARP_SHADER_OPT_V3_MASK`'s `0x400` on an NVIDIA host: whether a proven
+/// wave-uniform scalar read gets a `waveReadLaneFirst` anchor, so
+/// `nvgpucomp64` promotes the address chain built from it into GA104's
+/// 64-entry uniform register file (`UR0..UR63`) instead of a per-thread `R`.
+fn uniform_datapath() -> bool {
+    host_is_nvidia() && super::opt_v3_bit(super::OPT_V3_UNIFORM_DATAPATH)
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -5240,6 +5259,7 @@ impl<'a> Lower<'a> {
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
             let words = self.memory_load(lo, hi, None, nonuniform, n);
             for (k, x) in (0..n).zip(words) {
+                let x = self.anchor_uniform_sgpr(x, self.cur_site);
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
@@ -8972,8 +8992,42 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        let Fields::Smem {
+    /// [`super::OPT_V3_UNIFORM_DATAPATH`] (`0x400`, NVIDIA only): `v`, a scalar
+    /// the console's whole wave computed once (`s_buffer_load` / `s_load` out
+    /// of a view, and the words `memory_smem` writes), given a
+    /// `waveReadLaneFirst` anchor. The read is exact — every lane of the wave
+    /// holds the same value — and it is what tells `nvgpucomp64` that the
+    /// address chain built from `v` may live in GA104's 64-entry uniform
+    /// register file (`UR0..UR63`, `ULDC`/`UIADD3`/`ULEA`) instead of a
+    /// per-thread `R`.
+    ///
+    /// Never where the value is per-lane (a waterfall descriptor's dwords), and
+    /// never inside a branch only some lanes take: `waveReadLaneFirst` there
+    /// would read lane 0 of the host wave out of the waves that are here, and
+    /// the console's scalar was one number for the whole wave only because the
+    /// wave itself reached the load. Values already known uniform are left
+    /// alone: another first-lane read, a constant-buffer row (`ULDC`), the
+    /// group's own id.
+    fn anchor_uniform_sgpr(&mut self, v: V, site: Site) -> V {
+        if !uniform_datapath()
+            || !self.in_whole_block()
+            || self.x.res.waterfall.loads.contains(&site)
+            || !matches!(v, V::Inst(_))
+        {
+            return v;
+        }
+        let already = self.s.m.call_name(v).is_some_and(|name| {
+            name.starts_with("dx.op.waveReadLaneFirst")
+                || name.starts_with("dx.op.cbufferLoadLegacy")
+                || name.starts_with("dx.op.groupId")
+        });
+        if already {
+            return v;
+        }
+        self.first_lane(v, None).0
+    }
+
+    fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {        let Fields::Smem {
             data,
             offset,
             soffset,
@@ -9026,6 +9080,7 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let x = self.code_dword(a)?;
+                let x = self.anchor_uniform_sgpr(x, site);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -9103,6 +9158,7 @@ impl<'a> Lower<'a> {
             }
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
+                let x = self.anchor_uniform_sgpr(x, site);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -9118,6 +9174,7 @@ impl<'a> Lower<'a> {
                     .into_iter()
                     .enumerate()
                 {
+                    let x = self.anchor_uniform_sgpr(x, site);
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
             } else {
@@ -9143,6 +9200,7 @@ impl<'a> Lower<'a> {
                     for j in 0..n {
                         let x = self.s.m.extract(c, r, j);
                         let x = self.as_int(x);
+                        let x = self.anchor_uniform_sgpr(x, site);
                         self.write(inst, Reg::S(code + (k + j) as u8), x, None);
                     }
                     k += n;
@@ -12143,6 +12201,14 @@ impl<'a> Lower<'a> {
                 // The bits a loop over a wave OR has still to visit (`own_bits`): every lane of
                 // the host wave holds the same, so the first lane's is the lane's own.
                 let a = s(self, 0)?;
+                // `OPT_V3_UNIFORM_DATAPATH`: eliding the read strips the host's only proof that
+                // the value is one number for the wave, so an NVIDIA host is given the read
+                // back (exactly the lane's own value, as every lane holds the same): what
+                // `nvgpucomp64` promotes the address chains built from it into `UR0..UR63` on.
+                if uniform_datapath() {
+                    let (first, _) = self.first_lane(a, None);
+                    return int(self, first);
+                }
                 int(self, a)
             }
             "v_readfirstlane_b32"
@@ -17496,6 +17562,79 @@ mod int_image_load_tests {
                 plain.m.inst_count()
             );
         }
+    }
+
+    /// SMEM `s_buffer_load_dword` (`op` 0x08), one scalar load out of a view at
+    /// a place every thread reaches: one number for the console's whole wave.
+    const fn s_buffer_load(op: u8, dst: u8, base: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25 | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    /// A compute program whose work is one full-wave `s_buffer_load` from the
+    /// image table's SRV, stored to the UAV, lowered with the host as
+    /// `nvidia` and the third optimizer `v3`.
+    fn sbuffer_program(nvidia: bool, v3: bool) -> (crate::emit::shader::Shader, Vec<String>) {
+        let mut body = s_buffer_load(0x08, 16, 16, 0, 0).to_vec();
+        body.push(vop1(0x001, 0, 16));
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        super::TEST_HOST_NVIDIA.set(Some(nvidia));
+        let _g = OptGuard::set_switches(false, 0, v3);
+        let out = crate::emit::shader::recording(|| {
+            lower_cs_wave(Some(image_load_2d(5, 1, 16, 1)), &body, false)
+        });
+        drop(_g);
+        super::TEST_HOST_NVIDIA.set(None);
+        (out.0 .0, out.1)
+    }
+
+    fn wave_first_reads(ops: &[String]) -> usize {
+        ops.iter().filter(|o| *o == "waveReadLaneFirst.i32").count()
+    }
+
+    /// Cycle 19.3b (`OPT_V3_UNIFORM_DATAPATH`, `0x400`): on an NVIDIA host a
+    /// scalar load out of a view in a block every lane runs is anchored with a
+    /// `waveReadLaneFirst`, the proof `nvgpucomp64` promotes the address chain
+    /// built from it into `UR0..UR63` on.
+    #[test]
+    fn uniform_datapath_anchors_full_wave_smem_on_nvidia() {
+        let (plain, plain_ops) = sbuffer_program(true, false);
+        let (anchored, anchored_ops) = sbuffer_program(true, true);
+        assert!(
+            wave_first_reads(&anchored_ops) > wave_first_reads(&plain_ops),
+            "the pass adds the anchor: {:?} -> {:?}",
+            plain_ops,
+            anchored_ops
+        );
+        assert!(anchored.m.has_call("dx.op.waveReadLaneFirst"));
+        assert!(
+            !plain.m.has_call("dx.op.waveReadLaneFirst"),
+            "nothing anchors it without the pass: {:?}",
+            plain_ops
+        );
+    }
+
+    /// ... and never on another host, nor with the pass off: the same program
+    /// translated for the host's own scalar file keeps the reads it had.
+    #[test]
+    fn uniform_datapath_never_anchors_on_non_nvidia() {
+        let (_plain, plain_ops) = sbuffer_program(true, false);
+        let (amd, amd_ops) = sbuffer_program(false, true);
+        assert_eq!(
+            wave_first_reads(&amd_ops),
+            wave_first_reads(&plain_ops),
+            "another host is translated as before: {:?} -> {:?}",
+            plain_ops,
+            amd_ops
+        );
+        assert!(!amd.m.has_call("dx.op.waveReadLaneFirst"));
+        assert_eq!(
+            wave_first_reads(&plain_ops),
+            wave_first_reads(&sbuffer_program(true, false).1),
+            "deterministic"
+        );
     }
 }
 
