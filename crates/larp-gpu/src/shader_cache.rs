@@ -87,6 +87,9 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
         // default, and off translates every stage's size query and scalar memory
         // load another way, so a run with it off must not be served these.
         hash.update(&[u8::from(larp_shader::emit::opt_nvidia_uniform_handles())]);
+        // And the `mul`-by-constant strength reduction (`LARP_OPT_STRENGTH_REDUCE_MUL`):
+        // its shifts and adds are not the `IMAD`s the default makes.
+        hash.update(&[u8::from(larp_shader::emit::opt_strength_reduce_mul())]);
         // The Ampere fast-shader pass (`LARP_FAST_SHADER`), bitmask for bitmask: a
         // run with it on must never be served the strict translations of a run with
         // it off (or of another bitmask).

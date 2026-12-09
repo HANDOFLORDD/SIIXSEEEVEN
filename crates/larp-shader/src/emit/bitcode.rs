@@ -1794,6 +1794,16 @@ mod opt_v2_tests {
         let Ok(mut val) = Validator::load(Some(&path)) else {
             return;
         };
+        // The subject is the multiply's own flags: keep `LARP_OPT_STRENGTH_REDUCE_MUL`
+        // from turning it into shifts for this test.
+        let prev_strength = crate::emit::TEST_STRENGTH_REDUCE_MUL.replace(Some(false));
+        struct RestoreStrength(Option<bool>);
+        impl Drop for RestoreStrength {
+            fn drop(&mut self) {
+                crate::emit::TEST_STRENGTH_REDUCE_MUL.set(self.0);
+            }
+        }
+        let _strength = RestoreStrength(prev_strength);
         let mut s = Shader::new(false);
         s.threads = Some([64, 1, 1]);
         let h = s.root_uav_handle(0);

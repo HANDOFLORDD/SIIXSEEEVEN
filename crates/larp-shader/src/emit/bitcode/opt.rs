@@ -470,6 +470,31 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// The multiply `id` performs by a 32-bit integer constant, and its other
+/// operand: `(x, c)` for `Bin::Mul(x, c)` or `Bin::Mul(c, x)`. Exactly one
+/// operand must be the constant, and the result must be 32-bit.
+fn mul_by_const(m: &Module, id: u32) -> Option<(V, u32)> {
+    let inst = &m.insts[id as usize];
+    if m.int_bits(inst.ty) != Some(32) {
+        return None;
+    }
+    let Op::Bin(Bin::Mul, a, b) = inst.op else {
+        return None;
+    };
+    let value = |v: V| match v {
+        V::Const(c) => match m.consts[c as usize].1 {
+            Const::Int(bits) => Some(bits as u32),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (value(a), value(b)) {
+        (Some(c), None) => Some((b, c)),
+        (None, Some(c)) => Some((a, c)),
+        _ => None,
+    }
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -554,8 +579,12 @@ impl Module {
             // `LARP_SHADER_OPT_V2`'s simplify, a few more rounds (8) are
             // worth it: each can expose another range fold.
             let rounds = if crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_SIMPLIFY) { 8 } else { 4 };
+            // `LARP_OPT_STRENGTH_REDUCE_MUL`: once, before the rounds (it is
+            // idempotent: after it no `Mul` by a constant remains).
+            let mut reduced = self.strength_reduce_mul();
             for _ in 0..rounds {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes) | reduced;
+                reduced = false;
                 if passes & REUSE != 0
                     && crate::emit::opt_v3_bit(crate::emit::OPT_V3_DEDUP_HEAP_HANDLES)
                 {
@@ -1256,7 +1285,78 @@ impl Module {
         changed
     }
 
-    /// Per function: what a call of it does.
+    /// `LARP_OPT_STRENGTH_REDUCE_MUL`: a 32-bit multiply by a constant moves off
+    /// `IMAD` (GA104's `fmaheavy` pipe, contending with FP32 shading) onto `SHF`
+    /// and `IADD3` (`alu`), which run beside it. Exact for every input: for all
+    /// `x`, `x.wrapping_mul(2^k) == x.wrapping_shl(k)` and
+    /// `x.wrapping_mul((1 << hi) | (1 << lo)) == x.wrapping_shl(hi).wrapping_add(x.wrapping_shl(lo))`
+    /// in wrapping two's complement. Only powers of two and the common graphics
+    /// struct strides `{3, 5, 6, 9, 10, 12, 17, 18, 20, 24, 36, 40, 48}` are
+    /// rewritten (`* 0` and `* 1` are folded already, and a weird constant would
+    /// only add code). Float, 64-bit and non-constant multiplies are untouched.
+    fn strength_reduce_mul(&mut self) -> bool {
+        if !crate::emit::opt_strength_reduce_mul() {
+            return false;
+        }
+        /// Two-bit constants worth rewriting: every common struct stride.
+        const STRIDES: [u32; 13] = [3, 5, 6, 9, 10, 12, 17, 18, 20, 24, 36, 40, 48];
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len() + 4);
+            for id in body {
+                let Some((x, c)) = mul_by_const(self, id) else {
+                    new_body.push(id);
+                    continue;
+                };
+                let ty = self.insts[id as usize].ty;
+                // A flagged multiply (nuw nsw) keeps its flags: the shifts and the
+                // add are exact wherever it was.
+                let flags = self.insts[id as usize].flags;
+                if c.is_power_of_two() && (1..=31).contains(&c.trailing_zeros()) {
+                    let shift = self.i32(c.trailing_zeros());
+                    self.insts[id as usize].op = Op::Bin(Bin::Shl, x, shift);
+                    new_body.push(id);
+                    changed = true;
+                    continue;
+                }
+                if c.count_ones() == 2 && STRIDES.contains(&c) {
+                    let lo = c.trailing_zeros();
+                    let hi = (c ^ (1 << lo)).trailing_zeros();
+                    let hi_k = self.i32(hi);
+                    let high = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty,
+                        op: Op::Bin(Bin::Shl, x, hi_k),
+                        flags,
+                    });
+                    new_body.push(high);
+                    if lo == 0 {
+                        // `x * (2^hi + 1)` = `(x << hi) + x`.
+                        self.insts[id as usize].op = Op::Bin(Bin::Add, V::Inst(high), x);
+                    } else {
+                        // `x * (2^hi + 2^lo)` = `(x << hi) + (x << lo)`: two shifts in
+                        // parallel, one add (latency 2).
+                        let lo_k = self.i32(lo);
+                        let low = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty,
+                            op: Op::Bin(Bin::Shl, x, lo_k),
+                            flags,
+                        });
+                        new_body.push(low);
+                        self.insts[id as usize].op = Op::Bin(Bin::Add, V::Inst(high), V::Inst(low));
+                    }
+                    new_body.push(id);
+                    changed = true;
+                    continue;
+                }
+                new_body.push(id);
+            }
+            self.blocks[b].body = new_body;
+        }
+        changed
+    }
 
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
@@ -7170,5 +7270,153 @@ mod opt_v2_tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+}
+
+/// Cycle 19.2's `LARP_OPT_STRENGTH_REDUCE_MUL`: a 32-bit `mul` by a constant
+/// becomes shifts and adds, bit-exact for every input, and nothing else moves.
+#[cfg(test)]
+mod strength_reduce_tests {
+    use super::*;
+
+    /// The constants the pass rewrites: powers of two and the common struct
+    /// strides two bits wide.
+    const TARGETS: [u32; 25] = [
+        2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1 << 20, 1 << 30, //
+        3, 5, 6, 9, 10, 12, 17, 18, 20, 24, 36, 40, 48,
+    ];
+    /// Values around every wrap, sign and bit boundary.
+    const EDGES: [u32; 10] = [
+        0,
+        1,
+        7,
+        255,
+        1024,
+        0x1234_5678,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFFFF_0000,
+        u32::MAX,
+    ];
+
+    /// The pass's arithmetic on plain numbers, as the emitted shifts and adds
+    /// compute it.
+    fn reduced(x: u32, c: u32) -> u32 {
+        if c.is_power_of_two() {
+            x.wrapping_shl(c.trailing_zeros())
+        } else {
+            let lo = c.trailing_zeros();
+            let hi = (c ^ (1 << lo)).trailing_zeros();
+            x.wrapping_shl(hi).wrapping_add(x.wrapping_shl(lo))
+        }
+    }
+
+    /// The switch as it was, put back when dropped.
+    struct Switch(Option<bool>);
+
+    impl Drop for Switch {
+        fn drop(&mut self) {
+            crate::emit::TEST_STRENGTH_REDUCE_MUL.set(self.0);
+        }
+    }
+
+    fn switch(on: bool) -> Switch {
+        Switch(crate::emit::TEST_STRENGTH_REDUCE_MUL.replace(Some(on)))
+    }
+
+    /// A module whose `main` multiplies a loaded value by the constant `c`, and
+    /// the multiply's id.
+    fn module_with_mul(c: u32) -> (Module, u32) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let z = m.i32(0);
+        let x = m.call(b, reads, vec![z, z]);
+        let k = m.i32(c);
+        let V::Inst(id) = m.bin(b, Bin::Mul, x, k) else {
+            unreachable!()
+        };
+        m.terminate(b, Term::Ret);
+        (m, id)
+    }
+
+    /// Powers of two and the two-bit strides are exactly what plain `u32`
+    /// multiplication gives, across every edge and wrap.
+    #[test]
+    fn every_target_constant_is_bit_exact() {
+        for c in TARGETS {
+            for x in EDGES {
+                assert_eq!(
+                    reduced(x, c),
+                    x.wrapping_mul(c),
+                    "{x:#010x} * {c:#010x}"
+                );
+            }
+        }
+        // Exhaustive over a slice of the low bits as well: every `x` of 12 bits and
+        // every target constant, the stride arithmetic's own carries included.
+        for c in TARGETS {
+            for x in 0..(1u32 << 12) {
+                assert_eq!(reduced(x, c), x.wrapping_mul(c), "{x:#x} * {c:#x}");
+            }
+        }
+    }
+
+    /// A power of two becomes one shift; a two-bit stride becomes two shifts
+    /// (or a shift and the value itself) and an add, and no `mul` remains.
+    #[test]
+    fn the_ir_becomes_shifts_and_an_add_and_no_multiply_stays() {
+        let _on = switch(true);
+        for c in TARGETS {
+            let (mut m, id) = module_with_mul(c);
+            assert!(m.strength_reduce_mul(), "{c:#x} is rewritten");
+            match m.insts[id as usize].op {
+                Op::Bin(Bin::Shl, _, _) => assert!(
+                    c.is_power_of_two(),
+                    "{c:#x}: only a power of two is a bare shift"
+                ),
+                Op::Bin(Bin::Add, a, b) => {
+                    assert!(!c.is_power_of_two(), "{c:#x}: a two-bit stride is an add");
+                    let operands = [a, b];
+                    let shifts = operands.iter().filter(|&&v| match v {
+                        V::Inst(i) => matches!(m.insts[i as usize].op, Op::Bin(Bin::Shl, _, _)),
+                        _ => false,
+                    });
+                    assert!(shifts.count() >= 1, "{c:#x}: the add's operands are shifts");
+                }
+                ref other => panic!("{c:#x}: {other:?}"),
+            }
+            assert!(
+                !m.insts.iter().any(|i| matches!(i.op, Op::Bin(Bin::Mul, ..))),
+                "{c:#x}: a multiply remains"
+            );
+        }
+    }
+
+    /// `* 0`, `* 1`, three-bit and larger constants, and a run with the switch
+    /// off keep their multiply: the pass never bloats code it cannot simplify.
+    #[test]
+    fn other_constants_and_the_off_switch_keep_the_multiply() {
+        let _on = switch(true);
+        for c in [0u32, 1, 7, 11, 13, 100, 0xFFFF] {
+            let (mut m, id) = module_with_mul(c);
+            assert!(!m.strength_reduce_mul(), "{c:#x} is left as it is");
+            assert!(
+                matches!(m.insts[id as usize].op, Op::Bin(Bin::Mul, ..)),
+                "{c:#x} stays a multiply"
+            );
+        }
+        drop(_on);
+        let _off = switch(false);
+        let (mut m, id) = module_with_mul(8);
+        assert!(!m.strength_reduce_mul(), "the switch off rewrites nothing");
+        assert!(matches!(m.insts[id as usize].op, Op::Bin(Bin::Mul, ..)));
     }
 }

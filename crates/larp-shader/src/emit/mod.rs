@@ -206,6 +206,7 @@ thread_local! {
     pub(crate) static TEST_GUESS_WIDEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_NVIDIA_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_MS_CLAMP_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_STRENGTH_REDUCE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_OPT_NVIDIA_UNIFORM_HANDLES` (default on): on an NVIDIA host, a
@@ -239,6 +240,22 @@ pub fn opt_ms_clamp_lanes() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_opt_out(std::env::var("LARP_OPT_MS_CLAMP_LANES").ok().as_deref()))
+}
+
+/// `LARP_OPT_STRENGTH_REDUCE_MUL` (default on): a 32-bit `mul` by a constant
+/// becomes shifts and adds, which run on `alu` instead of GA104's `fmaheavy`
+/// `IMAD` pipe (`bitcode::opt::Module::strength_reduce_mul`, bit-exact for
+/// every input). `0`, `off`, `false` or `no` keeps every multiply an `IMAD`
+/// for an A/B; the emitted code differs, so [`crate::SWITCHES`] does not hold
+/// it and the shader cache keys on this value directly
+/// (`larp-gpu`'s `shader_cache`).
+pub fn opt_strength_reduce_mul() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_STRENGTH_REDUCE_MUL.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_out(std::env::var("LARP_OPT_STRENGTH_REDUCE_MUL").ok().as_deref()))
 }
 
 /// The structural shader optimizer (`LARP_SHADER_OPT_V2`): off unless the
