@@ -4044,22 +4044,6 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The uploads waiting that are not readback objects' (they go to the copy queue), taken by
-/// submission `number`; readback objects' stay queued for [`owned_sends`] on the graphics queue
-/// ([`OWNED_WAITING`] stays true while any remain).
-pub(crate) fn owned_sends_non_readback(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut s.sends)
-        .into_iter()
-        .partition(|send| send.copy.readback().is_none());
-    s.sends = kept;
-    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
-    for send in &taken {
-        s.staging.taken(send.arena, number);
-    }
-    taken
-}
-
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers_mut();
