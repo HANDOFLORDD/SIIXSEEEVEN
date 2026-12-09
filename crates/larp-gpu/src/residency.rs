@@ -25,8 +25,9 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
+//! Opt-in: WDDM residency priority tagging adds `+44.3 s` of title load and
+//! double the `>50 ms` hitch budget on RTX 3070, so it is off unless
+//! `LARP_RESIDENCY_PRIORITY` is `1`/`on`/`true`/`yes`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -86,15 +87,15 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
         .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default off).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -209,14 +210,14 @@ mod tests {
     use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
 
     #[test]
-    fn env_flag_defaults_on_and_respects_disable_values() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new(""))));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new("true"))));
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+    fn env_flag_defaults_off_and_only_enables_on_affirmative_values() {
+        assert!(!flag_on(None), "off unless asked for");
+        assert!(!flag_on(Some(OsStr::new(""))));
+        for on in ["1", "on", "ON", "true", "TRUE", "yes", "YES", " 1 ", "on\r\n", "\tyes "] {
+            assert!(flag_on(Some(OsStr::new(on))), "{on:?} should enable residency priorities");
+        }
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse ", "2", "enable"] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave residency priorities off");
         }
     }
 

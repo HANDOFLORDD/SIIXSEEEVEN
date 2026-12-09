@@ -2719,7 +2719,6 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
-                zones.mark(list, feature.made_for.generator.card_name());
                 prepared = async_fsr;
                 if async_fsr {
                     // The generation runs on the compute queue, this list's
@@ -2727,6 +2726,7 @@ pub(crate) fn present(
                     // that shows the pictures puts them back to rest
                     // ([`Presenting::show`]).
                 } else {
+                    zones.mark(list, feature.made_for.generator.card_name());
                     match &feature.of {
                         Of::Ngx(ngx) => {
                             let evaluation = Evaluation {
@@ -2824,16 +2824,18 @@ pub(crate) fn present(
                         )]);
                     }
                 }
-                // (The async path leaves the kept picture and the colour without
-                // the interface where its compute list reads them: the Direct list
-                // that shows the pictures puts them back to rest.)
-                if !async_fsr {
-                    list.ResourceBarrier(&[transition(
-                        &pictures.kept,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        PICTURE_REST,
-                    )]);
-                }
+            }
+            // (The async path leaves the kept picture and the colour without
+            // the interface where its compute list reads them: the Direct list
+            // that shows the pictures puts them back to rest. The sync path
+            // restores the kept picture here even if `make_feature` failed, so
+            // a refused generation never leaves it in the shader-read state.)
+            if !async_fsr {
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                )]);
             }
         }
     });
@@ -3131,7 +3133,8 @@ fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
 }
 
-/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+/// Maximum schedule-shift budget (and sync-path fence-wait budget) for
+/// `pacer()`'s anchor.
 ///
 /// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
 /// title's present, and `pacer()` adds the anchor shift to every waiting entry.
@@ -3141,6 +3144,27 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     let slot = interval / (each.max(1) + 1);
     let margin = Duration::from_millis(1).min(slot / 4);
     slot.saturating_sub(margin)
+}
+
+/// The most `pacer()` waits for the async FSR fence before shifting the
+/// waiting pictures: three quarters of the interval (`LARP_ASYNC_FG_WAIT_PCT`,
+/// clamped `50..=88`, default `75`), under `interval - 4 ms` and never below
+/// [`anchor_wait_cap`]. Waiting this long lets `DIRECT` queue enough of
+/// `Frame N+1` ahead of `show(Generated(0))` to hide the fence; the `Kept`
+/// deadline still shifts by at most [`anchor_wait_cap`], so it never slips
+/// past its next present.
+fn async_anchor_wait_cap(interval: Duration) -> Duration {
+    static PCT: OnceLock<u32> = OnceLock::new();
+    let pct = *PCT.get_or_init(|| {
+        std::env::var("LARP_ASYNC_FG_WAIT_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(75, |v| v.clamp(50, 88))
+    });
+    let target = interval * pct / 100;
+    let floor = anchor_wait_cap(interval, 1);
+    let ceiling = interval.saturating_sub(Duration::from_millis(4));
+    target.max(floor).min(ceiling)
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -3156,10 +3180,15 @@ fn pacer() {
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Waited for by the
         // fence's own event where the host has one (`LARP_FG_EVENT_WAIT`),
-        // else polled every half millisecond; shifted by at most
-        // `anchor_wait_cap` (`interval / (each + 1) - margin`), so the
-        // title's own picture (`Kept`, queued at `interval * each /
-        // (each + 1)`) always stays strictly ahead of its next present
+        // else polled every half millisecond.
+        //
+        // The wait budget and the deadline shift are separate. The async FSR
+        // path waits up to `async_anchor_wait_cap` (three quarters of the
+        // interval), so `DIRECT` queues enough of `Frame N+1` ahead of
+        // `show(Generated(0))` to hide the fence; the `Kept` deadline still
+        // shifts by at most `anchor_wait_cap` (`interval / (each + 1) -
+        // margin`), so the title's own picture (`Kept`, queued at `interval *
+        // each / (each + 1)`) always stays strictly ahead of its next present
         // across 2x, 3x, and 4x.
         let anchor = presenting.as_ref().and_then(|p| {
             let a = p.anchor.as_ref()?;
@@ -3167,16 +3196,22 @@ fn pacer() {
             // waits: at 2x the async path queues `Generated(0)` and `Kept`,
             // and `Kept`'s step is still half the interval.)
             let each = generated_each().max(1);
-            Some((a.value, a.since, anchor_wait_cap(p.interval, each), a.fence.clone(), a.shift_generated))
+            let shift_cap = anchor_wait_cap(p.interval, each);
+            let wait_cap = if a.shift_generated {
+                shift_cap
+            } else {
+                async_anchor_wait_cap(p.interval)
+            };
+            Some((a.value, a.since, wait_cap, shift_cap, a.fence.clone(), a.shift_generated))
         });
-        if let Some((value, since, most, fence, shift_generated)) = anchor {
+        if let Some((value, since, wait_cap, shift_cap, fence, shift_generated)) = anchor {
             // SAFETY: our fence.
             let made = unsafe { fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            if made || took >= most {
+            if made || took >= wait_cap {
                 if let Some(p) = presenting.as_mut() {
                     p.anchor = None;
-                    let shift = took.min(most);
+                    let shift = took.min(shift_cap);
                     shift_waiting(&mut p.waiting, shift, shift_generated);
                 }
             } else if pace_event_wait()
@@ -3185,7 +3220,7 @@ fn pacer() {
                 // The wait is the pacer's own, outside `PRESENTING`: nothing
                 // in a present can block on it, and it ends on the fence's
                 // event or on a present's wake, both within the cap.
-                let wait = most.saturating_sub(took).max(Duration::from_millis(1));
+                let wait = wait_cap.saturating_sub(took).max(Duration::from_millis(1));
                 drop(presenting);
                 let waited = crate::spiketrace::enabled().then(Instant::now);
                 events.wait(&fence, value, wait);
@@ -3443,7 +3478,7 @@ mod motion_scale_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, anchor_wait_cap, async_anchor_wait_cap, clamp_step};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -3479,6 +3514,48 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn async_anchor_wait_cap_reaches_three_quarters_under_the_interval() {
+        // 32 ms frames: three quarters is 24 ms, under the `interval - 4 ms` ceiling.
+        let interval = Duration::from_millis(32);
+        assert_eq!(async_anchor_wait_cap(interval), Duration::from_millis(24));
+        assert!(
+            async_anchor_wait_cap(interval) < interval - Duration::from_millis(4),
+            "the async wait cap must stay under interval - 4 ms"
+        );
+        // Floored at the sync cap and always under the interval at any frame step.
+        for interval in [
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            let cap = async_anchor_wait_cap(interval);
+            assert!(cap >= anchor_wait_cap(interval, 1), "{interval:?}: floored at anchor_wait_cap");
+            assert!(cap < interval, "{interval:?}: under the interval");
+        }
+    }
+
+    #[test]
+    fn widened_async_wait_still_shifts_kept_before_the_next_present() {
+        // `Kept` is queued at `interval * each / (each + 1)`; the async wait now
+        // reaches the wider cap, but `shift = took.min(shift_cap)` keeps the
+        // deadline shift bounded by `anchor_wait_cap`, so `Kept` stays strictly
+        // ahead of the next present even when `took == wait_cap`.
+        let interval = Duration::from_millis(32);
+        let each = 1u32;
+        let kept_at = interval / (each + 1) * each;
+        let wait_cap = async_anchor_wait_cap(interval);
+        let shift_cap = anchor_wait_cap(interval, each);
+        let took = wait_cap;
+        let shift = took.min(shift_cap);
+        assert_eq!(shift, shift_cap, "the deadline shift is still capped at anchor_wait_cap");
+        assert!(
+            kept_at + shift < interval,
+            "Kept at {kept_at:?} + shift {shift:?} must stay strictly before {interval:?}"
+        );
     }
 }
 
