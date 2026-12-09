@@ -403,10 +403,11 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// would never be written there as a debug line: with [`log_on`] it is an
 /// info one (the GPU X-Ray's twelve-pool ledger).
 pub(crate) fn second() {
+    // One compact info line every [`EVERY`] keeps the small-copy and
+    // ownedslab tight-align ledgers in `play.log` whether or not
+    // `LARP_HOSTMEM_LOG` / `DEBUG` is on.
+    placements_line();
     if !tracing::enabled!(tracing::Level::DEBUG) && !log_on() {
-        // A release build caps logging at info: one compact line every
-        // [`EVERY`] keeps the copies' ledgers in `play.log`.
-        placements_line();
         return;
     }
     let start = *START.get_or_init(Instant::now);

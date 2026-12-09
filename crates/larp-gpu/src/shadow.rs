@@ -2090,11 +2090,11 @@ impl Shadow {
             // The copy's own length, so a tight placement takes the
             // driver's allocation size for it (not its 64 KiB rounding).
             let slab = crate::ownedslab::place(len)?;
-            alloc_size = slab.alloc();
             let needs_zero = slab.needs_zero;
             let buffer = host()?
                 .owned_title_buffer(slab.width, Some((&slab.heap, slab.offset, slab.align, slab.flags)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &slab.heap))?;
+            alloc_size = slab.alloc();
             slab.attach(&buffer);
             if needs_zero {
                 // The title's bytes, not the placement's 64 KiB padding: the
@@ -2279,11 +2279,11 @@ impl Shadow {
         let mut alloc_size = size;
         let placed_buf = if len > 0 {
             crate::ownedslab::place(len).and_then(|slab| {
-                alloc_size = slab.alloc();
                 let needs_zero = slab.needs_zero;
                 let buffer = host()?
                     .uav_buffer_from_aligned(&slab.heap, slab.offset, slab.width, slab.align, slab.flags)
                     .filter(|buffer| crate::poolheap::hold(buffer, &slab.heap))?;
+                alloc_size = slab.alloc();
                 slab.attach(&buffer);
                 if needs_zero {
                     // The title's bytes, not the placement's padding (as
