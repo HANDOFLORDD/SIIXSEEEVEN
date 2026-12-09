@@ -2497,6 +2497,9 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_ray_queries(&host.device);
             crate::vrs::announce(&host.device);
+            // The driver shader cache trimmer's thread: woken once when the
+            // pipelines are warmed ([`crate::drivercache`]).
+            crate::drivercache::second();
             Some(host)
         }
         Err(e) => {

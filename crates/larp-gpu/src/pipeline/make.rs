@@ -1650,6 +1650,9 @@ pub fn wait_until_all_made() {
             "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+    // The driver's shader cache was mapped and read through by the warmup:
+    // its dead pages leave the working set now, once ([`crate::drivercache`]).
+    crate::drivercache::trim_now();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).

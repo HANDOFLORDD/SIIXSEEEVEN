@@ -28,6 +28,7 @@ mod byteviews;
 mod pix;
 mod made;
 mod heaps;
+mod drivercache;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
