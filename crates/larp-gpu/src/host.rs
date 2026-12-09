@@ -18752,10 +18752,15 @@ impl Host {
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
     /// one ExecuteCommandLists scope.
+    ///
+    /// A placement is `(heap, offset, alignment, flags)`: `crate::ownedslab`
+    /// places its copies on 64 KiB as before, or on 256 bytes with
+    /// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` where the Agility SDK takes
+    /// tight placed-buffer alignment (the alignment and flags it returns).
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
-        placement: Option<(&ID3D12Heap, u64)>,
+        placement: Option<(&ID3D12Heap, u64, u64, D3D12_RESOURCE_FLAGS)>,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
@@ -18766,13 +18771,15 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: placement
+                .map_or(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, |(.., flags)| flags),
+            Alignment: placement.map_or(0, |(_, _, align, _)| align),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
-            if let Some((heap, offset)) = placement {
+            if let Some((heap, offset, ..)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
                 crate::made::at("card buffer", size);
@@ -18855,8 +18862,23 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_from_aligned(heap, from, size, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+
+    /// [`Host::uav_buffer_from`] with the placement's own alignment and
+    /// resource flags (`crate::ownedslab`'s tight placements: 256 bytes and
+    /// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`; `0` keeps 64 KiB).
+    pub(crate) fn uav_buffer_from_aligned(
+        &self,
+        heap: &ID3D12Heap,
+        from: u64,
+        size: u64,
+        align: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+    ) -> Option<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: align,
             Width: size.max(1),
             Height: 1,
             DepthOrArraySize: 1,
@@ -18866,7 +18888,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;

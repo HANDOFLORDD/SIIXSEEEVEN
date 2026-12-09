@@ -69,6 +69,14 @@ pub(crate) fn opt_staging_large_pool() -> bool {
     env_bool(&ON, "LARP_OPT_STAGING_LARGE_POOL", "staging large-upload pool & warm arena floor")
 }
 
+/// Whether placed GPU-owned buffers may take the Agility SDK's tight
+/// placed-buffer alignment (`crate::ownedslab`, `LARP_OPT_TIGHT_ALIGNMENT`).
+#[inline]
+pub(crate) fn opt_tight_alignment() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_TIGHT_ALIGNMENT", "tight placed buffer alignment")
+}
+
 #[inline]
 pub(crate) fn opt_copy_desc_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

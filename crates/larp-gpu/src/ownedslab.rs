@@ -25,6 +25,17 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! **Tight alignment.** A copy smaller than 64 KiB used to take a whole
+//! 64 KiB range of its heap. Where the Agility SDK's placed-buffer tight
+//! alignment is there (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, tier 1; not
+//! on RenderDoc, older drivers or Wine/vkd3d), the copy is placed on 256
+//! bytes at the driver's own allocation size instead
+//! (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`, `GetResourceAllocationInfo`,
+//! `LARP_OPT_TIGHT_ALIGNMENT=0` to turn it off): ~50-150 MiB of an 8 GiB
+//! card's L1 VRAM for the thousands of small copies a world load makes.
+//! Where the query says a tight placement would take a whole 64 KiB page
+//! anyway, the standard placement is kept unchanged.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -32,9 +43,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
+    D3D12_FEATURE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Heap,
+    ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// The bytes of a heap.
@@ -45,6 +59,109 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` (`d3d12.h`).
+const FEATURE_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (`d3d12.h`, also in
+/// `D3D12MemAlloc.cpp:250`). Not in `windows` 0.62.2 yet.
+pub(crate) const FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+/// `D3D12_TIGHT_ALIGNMENT_TIER_1` (`d3d12.h`).
+const TIGHT_ALIGNMENT_TIER_1: u32 = 1;
+/// Minimum alignment floor (`D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`
+/// = `D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT`).
+pub(crate) const TIGHT_ALIGN_FLOOR: u64 = 256;
+
+/// `D3D12_FEATURE_DATA_D3D12_TIGHT_ALIGNMENT` (`d3d12.h`).
+#[repr(C)]
+struct FeatureDataTightAlignment {
+    support_tier: u32,
+}
+
+/// Copies placed on [`TIGHT_ALIGN_FLOOR`] bytes instead of 64 KiB: alive,
+/// their bytes, the bytes they saved against the 64 KiB rounding, and the
+/// total made.
+static TIGHT_LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
+static TIGHT_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static TIGHT_SAVED_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static TIGHT_TOTAL_ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+/// The copies placed tight and alive, their bytes, the bytes they saved
+/// against a 64 KiB placement, the total ever placed, and the heap bytes
+/// kept (`Counts::kept`); `(live_count, live_bytes, saved_live_bytes,
+/// total_allocs, slabs_kept_bytes)`.
+pub(crate) fn tight_stats() -> (u64, u64, u64, u64, u64) {
+    (
+        TIGHT_LIVE_COUNT.load(Relaxed),
+        TIGHT_LIVE_BYTES.load(Relaxed),
+        TIGHT_SAVED_LIVE_BYTES.load(Relaxed),
+        TIGHT_TOTAL_ALLOCS.load(Relaxed),
+        COUNTS.kept.load(Relaxed),
+    )
+}
+
+/// Whether the device takes placed-buffer tight alignment
+/// (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, tier 1), asked once.
+///
+/// RenderDoc, older drivers and Wine/vkd3d answer nothing usable, and every
+/// placement stays on 64 KiB there.
+pub(crate) fn tight_alignment_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        if !crate::perf_flags::opt_tight_alignment() {
+            tracing::info!(supported = false, reason = "disabled by LARP_OPT_TIGHT_ALIGNMENT",
+                "ownedslab: D3D12 tight placed buffer alignment (LARP_OPT_TIGHT_ALIGNMENT)");
+            return false;
+        }
+        let mut data = FeatureDataTightAlignment { support_tier: 0 };
+        // SAFETY: writes `data`, of the size given.
+        let res = unsafe {
+            device.CheckFeatureSupport(
+                FEATURE_TIGHT_ALIGNMENT,
+                (&raw mut data).cast(),
+                size_of::<FeatureDataTightAlignment>() as u32,
+            )
+        };
+        let supported = res.is_ok() && data.support_tier >= TIGHT_ALIGNMENT_TIER_1;
+        tracing::info!(
+            supported,
+            tier = data.support_tier,
+            asked = ?res.as_ref().err(),
+            "ownedslab: D3D12 tight placed buffer alignment (LARP_OPT_TIGHT_ALIGNMENT)"
+        );
+        supported
+    })
+}
+
+/// The width, allocation bytes and alignment of a tight placement of a copy
+/// of `len` bytes: the driver's own size for the buffer, `None` where the
+/// query is not usable or the placement would take a whole 64 KiB page.
+fn tight_alloc(device: &ID3D12Device, len: u64) -> Option<(u64, u64, u64)> {
+    let width = len.max(1).next_multiple_of(TIGHT_ALIGN_FLOOR);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: TIGHT_ALIGN_FLOOR,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | FLAG_USE_TIGHT_ALIGNMENT,
+        ..Default::default()
+    };
+    // SAFETY: a live device and a well-formed buffer description.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    if info.Alignment == 0
+        || !info.Alignment.is_power_of_two()
+        || info.SizeInBytes == u64::MAX
+        || info.SizeInBytes == 0
+    {
+        return None;
+    }
+    let align = info.Alignment.max(TIGHT_ALIGN_FLOOR);
+    let bytes = info.SizeInBytes.max(width).next_multiple_of(align);
+    (bytes < ALIGN).then_some((width, bytes, align))
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -101,24 +218,69 @@ pub(crate) struct Placed {
     sink: SinkRef,
     heap_id: usize,
     offset: u64,
+    /// The heap range reserved: the copy's 64 KiB rounding, or the driver's
+    /// own allocation size of a tight placement.
     bytes: u64,
+    /// A tight placement (`TIGHT_LIVE_*` count it), and what it saved
+    /// against the copy's 64 KiB rounding.
+    tight: bool,
+    saved: u64,
 }
 
 impl Drop for Placed {
     fn drop(&mut self) {
         self.counts.live.fetch_sub(self.bytes, Relaxed);
+        if self.tight {
+            TIGHT_LIVE_COUNT.fetch_sub(1, Relaxed);
+            TIGHT_LIVE_BYTES.fetch_sub(self.bytes, Relaxed);
+            TIGHT_SAVED_LIVE_BYTES.fetch_sub(self.saved, Relaxed);
+        }
         self.sink.release(self.heap_id, self.offset, self.bytes);
     }
 }
 
+impl Placed {
+    /// Reserves `[offset, offset + bytes)` of heap `heap_id` for `counts`,
+    /// counting a tight placement's bytes and savings (see [`tight_stats`]).
+    fn new(
+        counts: &'static Counts,
+        sink: SinkRef,
+        heap_id: usize,
+        offset: u64,
+        bytes: u64,
+        tight_saved: Option<u64>,
+    ) -> Placed {
+        if let Some(saved) = tight_saved {
+            TIGHT_LIVE_COUNT.fetch_add(1, Relaxed);
+            TIGHT_LIVE_BYTES.fetch_add(bytes, Relaxed);
+            TIGHT_SAVED_LIVE_BYTES.fetch_add(saved, Relaxed);
+            TIGHT_TOTAL_ALLOCS.fetch_add(1, Relaxed);
+        }
+        Placed { counts, sink, heap_id, offset, bytes, tight: tight_saved.is_some(), saved: tight_saved.unwrap_or(0) }
+    }
+}
+
 /// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
+/// bytes goes on `align` (the offset, and the next free one after it);
+/// `None` if it does not fit.
+#[cfg_attr(not(test), allow(dead_code))]
+fn fit_aligned(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
+    (end <= HEAP).then_some((at, end))
+}
+
+/// [`fit_aligned`] on a 64 KiB placement.
 #[cfg_attr(not(test), allow(dead_code))]
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    fit_aligned(next, size, ALIGN)
+}
+
+/// Where a free range `[free_at, free_at + free_len)` of `len` bytes takes a
+/// buffer of `bytes` on `align`: its offset, `None` where it does not fit.
+fn free_fit(free_at: u64, free_len: u64, bytes: u64, align: u64) -> Option<u64> {
+    let at = free_at.checked_next_multiple_of(align)?;
+    (at - free_at).checked_add(bytes).filter(|&need| need <= free_len).map(|_| at)
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
@@ -159,38 +321,66 @@ impl<H> SlabsState<H> {
         Self { counts, heaps: Vec::new() }
     }
 
-    /// Finds the fullest existing heap that can fit `bytes`, returning
-    /// `(heap_idx, offset, needs_zero)`.
-    fn find_fit(&mut self, bytes: u64, allow_reuse: bool) -> Option<(usize, u64, bool)> {
-        let mut best: Option<(u64, usize, u64, bool)> = None;
+    /// Finds the fullest existing heap that can fit `bytes` on `align`,
+    /// returning `(heap_idx, offset, needs_zero)`.
+    fn find_fit_aligned(&mut self, bytes: u64, align: u64, allow_reuse: bool) -> Option<(usize, u64, bool)> {
+        let mut best: Option<(u64, usize, u64, u64, bool)> = None;
         for (idx, slot) in self.heaps.iter().enumerate() {
             let Some(h) = slot.as_ref() else { continue };
             let remaining = HEAP - h.live_bytes;
-            if allow_reuse
-                && let Some((&at, _)) = h.free.iter().find(|&(_, &len)| len >= bytes)
-            {
-                if best.as_ref().is_none_or(|b| remaining < b.0) {
-                    best = Some((remaining, idx, at, true));
+            if allow_reuse {
+                let mut pick: Option<(u64, u64)> = None;
+                for (&free_at, &free_len) in h.free.iter() {
+                    if let Some(at) = free_fit(free_at, free_len, bytes, align) {
+                        pick = Some((at, free_at));
+                        break;
+                    }
                 }
-                continue;
+                if let Some((at, free_at)) = pick {
+                    if best.as_ref().is_none_or(|b| remaining < b.0) {
+                        best = Some((remaining, idx, at, free_at, true));
+                    }
+                    continue;
+                }
             }
-            if h.fresh + bytes <= HEAP && best.as_ref().is_none_or(|b| remaining < b.0) {
-                best = Some((remaining, idx, h.fresh, false));
+            let Some((at, _)) = fit_aligned(h.fresh, bytes, align) else { continue };
+            if best.as_ref().is_none_or(|b| remaining < b.0) {
+                best = Some((remaining, idx, at, at, false));
             }
         }
-        let (_, idx, at, needs_zero) = best?;
+        let (_, idx, at, free_at, needs_zero) = best?;
         let h = self.heaps[idx].as_mut()?;
         if needs_zero {
-            let len = h.free.remove(&at)?;
-            if len > bytes {
-                h.free.insert(at + bytes, len - bytes);
+            // Take `bytes` from the free range at `free_at`: keep any
+            // leading alignment padding and any tail as free ranges.
+            let len = h.free.remove(&free_at)?;
+            let pad = at - free_at;
+            if pad > 0 {
+                h.free.insert(free_at, pad);
+            }
+            let rem = len - pad - bytes;
+            if rem > 0 {
+                h.free.insert(at + bytes, rem);
             }
         } else {
-            h.fresh += bytes;
+            // With placements on a `bytes` multiple of their alignment and a
+            // heap base on 64 KiB, `at` is `h.fresh` except after a tight
+            // placement narrows the step: the gap left, under `align`, goes
+            // back to the free list where the free list is on.
+            if at > h.fresh && slab_freelist() {
+                h.free.insert(h.fresh, at - h.fresh);
+            }
+            h.fresh = at + bytes;
         }
         h.live_bytes += bytes;
         self.counts.live.fetch_add(bytes, Relaxed);
         Some((idx, at, needs_zero))
+    }
+
+    /// [`SlabsState::find_fit_aligned`] on a 64 KiB placement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn find_fit(&mut self, bytes: u64, allow_reuse: bool) -> Option<(usize, u64, bool)> {
+        self.find_fit_aligned(bytes, ALIGN, allow_reuse)
     }
 
     fn install_and_take(&mut self, heap: H, bytes: u64) -> (usize, u64) {
@@ -292,6 +482,7 @@ impl<H: Send> FreeSink for Mutex<SlabsState<H>> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn place_in<H: Clone + Send>(
     state: &Mutex<SlabsState<H>>,
     sink: SinkRef,
@@ -299,20 +490,34 @@ fn place_in<H: Clone + Send>(
     allow_reuse: bool,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, bool, Placed)> {
-    if size == 0 || size > LARGEST {
+    let bytes = size.next_multiple_of(ALIGN);
+    place_in_aligned(state, sink, size, bytes, ALIGN, allow_reuse, None, make)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_in_aligned<H: Clone + Send>(
+    state: &Mutex<SlabsState<H>>,
+    sink: SinkRef,
+    size: u64,
+    bytes: u64,
+    align: u64,
+    allow_reuse: bool,
+    tight_saved: Option<u64>,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, bool, Placed)> {
+    if size == 0 || size > LARGEST || bytes == 0 {
         return None;
     }
-    let bytes = size.next_multiple_of(ALIGN);
     let counts = {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         let counts = s.counts;
-        if let Some((heap_id, offset, needs_zero)) = s.find_fit(bytes, allow_reuse) {
+        if let Some((heap_id, offset, needs_zero)) = s.find_fit_aligned(bytes, align, allow_reuse) {
             let heap = s.heaps[heap_id].as_ref()?.heap.clone();
             return Some((
                 heap,
                 offset,
                 needs_zero,
-                Placed { counts, sink, heap_id, offset, bytes },
+                Placed::new(counts, sink, heap_id, offset, bytes, tight_saved),
             ));
         }
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
@@ -322,7 +527,7 @@ fn place_in<H: Clone + Send>(
     };
     let heap = make()?;
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((heap_id, offset, needs_zero)) = s.find_fit(bytes, allow_reuse) {
+    if let Some((heap_id, offset, needs_zero)) = s.find_fit_aligned(bytes, align, allow_reuse) {
         let existing = s.heaps[heap_id].as_ref()?.heap.clone();
         drop(s);
         drop(heap);
@@ -330,7 +535,7 @@ fn place_in<H: Clone + Send>(
             existing,
             offset,
             needs_zero,
-            Placed { counts, sink, heap_id, offset, bytes },
+            Placed::new(counts, sink, heap_id, offset, bytes, tight_saved),
         ));
     }
     if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
@@ -339,7 +544,7 @@ fn place_in<H: Clone + Send>(
         return None;
     }
     let (heap_id, offset) = s.install_and_take(heap.clone(), bytes);
-    Some((heap, offset, false, Placed { counts, sink, heap_id, offset, bytes }))
+    Some((heap, offset, false, Placed::new(counts, sink, heap_id, offset, bytes, tight_saved)))
 }
 
 static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
@@ -387,12 +592,68 @@ thread_local! {
     static TEST_SLAB_FREELIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// A slab range for a placed buffer: the heap, where in it, whether it must
+/// be zeroed on the GPU first, and the resource description's width,
+/// alignment and flags.
+pub(crate) struct Placement {
+    /// The heap to place the resource in.
+    pub heap: ID3D12Heap,
+    /// The offset in it.
+    pub offset: u64,
+    /// Whether the range was reused and must be zeroed on the GPU before use.
+    pub needs_zero: bool,
+    /// The resource descriptor's width: the copy's length rounded to
+    /// [`TIGHT_ALIGN_FLOOR`] for a tight placement, else its 64 KiB size.
+    pub width: u64,
+    /// The alignment the resource must be created with
+    /// ([`TIGHT_ALIGN_FLOOR`] or 64 KiB).
+    pub align: u64,
+    /// The resource's flags: unordered access, and the tight-alignment bit
+    /// for a tight placement.
+    pub flags: D3D12_RESOURCE_FLAGS,
+    placed: Placed,
+}
+
+impl Placement {
+    /// The heap bytes this placement reserves: the resource's own
+    /// allocation (a tight placement's, or the 64 KiB rounding).
+    pub(crate) fn alloc(&self) -> u64 {
+        self.placed.bytes
+    }
+
+    /// Binds the range to `buffer`'s lifetime (see [`attach`]).
+    pub(crate) fn attach(self, buffer: &ID3D12Resource) {
+        attach(buffer, self.placed);
+    }
+}
+
 /// A heap, offset in it, whether the range was reused and must be zeroed on
 /// the GPU before use, and its [`Placed`] guard; `None` for a copy to commit
 /// on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
+///
+/// `len` is the copy's own length (not rounded): a tight placement takes the
+/// driver's allocation size for it, a standard one its 64 KiB rounding.
+pub(crate) fn place(len: u64) -> Option<Placement> {
+    if len == 0 || len > LARGEST {
+        return None;
+    }
+    let size = len.next_multiple_of(ALIGN);
+    let tight = crate::host::host()
+        .filter(|host| tight_alignment_supported(&host.device))
+        .and_then(|host| tight_alloc(&host.device, len));
+    let (width, bytes, align, saved) = match tight {
+        Some((width, bytes, align)) => (width, bytes, align, Some(size - bytes)),
+        None => (size, size, ALIGN, None),
+    };
     let allow_reuse = slab_freelist() && zero_source().is_some();
-    place_in(&SLABS, SinkRef::Static(&SLABS), size, allow_reuse, make)
+    let (heap, offset, needs_zero, placed) =
+        place_in_aligned(&SLABS, SinkRef::Static(&SLABS), len, bytes, align, allow_reuse, saved, make)?;
+    let flags = if saved.is_some() {
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | FLAG_USE_TIGHT_ALIGNMENT
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    };
+    Some(Placement { heap, offset, needs_zero, width, align, flags, placed })
 }
 
 #[repr(C)]
@@ -625,6 +886,20 @@ mod tests {
             place_in(&self.state, sink, size, true, make)
         }
 
+        /// A placement of `bytes` on `align` for a copy of `size` bytes, as
+        /// [`place`] makes tight ones (narrower than its 64 KiB rounding).
+        fn place_aligned(
+            &self,
+            size: u64,
+            bytes: u64,
+            align: u64,
+            saved: Option<u64>,
+            make: impl FnOnce() -> Option<H>,
+        ) -> Option<(H, u64, bool, Placed)> {
+            let sink = SinkRef::Shared(Arc::clone(&self.state) as Arc<dyn FreeSink>);
+            place_in_aligned(&self.state, sink, size, bytes, align, true, saved, make)
+        }
+
         fn clear_heaps(&self) {
             self.state.lock().unwrap().heaps.clear();
         }
@@ -719,6 +994,66 @@ mod tests {
             "expected idle heaps trimmed to <= SLACK ({SLACK}), got {}",
             trim_c.kept.load(Relaxed)
         );
+    }
+
+    #[test]
+    fn tight_ranges_pack_on_256_bytes_and_a_64_kib_copy_keeps_its_alignment() {
+        let c = counts();
+        let slabs = TestSlabs::<u32>::new(c);
+        let saved = Some(ALIGN - 256);
+        let t0 = slabs.place_aligned(256, 256, TIGHT_ALIGN_FLOOR, saved, || Some(1)).unwrap();
+        let t1 = slabs.place_aligned(256, 256, TIGHT_ALIGN_FLOOR, saved, || unreachable!()).unwrap();
+        let t2 = slabs.place_aligned(256, 256, TIGHT_ALIGN_FLOOR, saved, || unreachable!()).unwrap();
+        assert_eq!((t0.1, t1.1, t2.1), (0, 256, 512), "three 256 B copies take three 256 B steps");
+        assert!(!t0.2 && !t1.2 && !t2.2, "fresh ranges are zeroed already");
+        assert_eq!(c.live.load(Relaxed), 3 * 256);
+        // A 64 KiB copy skips the 256 B gap the tight placements left.
+        let big = slabs.place_aligned(ALIGN, ALIGN, ALIGN, None, || unreachable!()).unwrap();
+        assert_eq!(big.1, ALIGN);
+        assert_eq!(c.live.load(Relaxed), 3 * 256 + ALIGN);
+        drop((t0, t1, t2, big));
+        assert_eq!(c.live.load(Relaxed), 0, "the tight ranges give their own bytes back");
+    }
+
+    #[test]
+    fn tight_placements_and_their_gaps_split_and_coalesce_in_the_free_list() {
+        let _free = FreeList::on();
+        let c = counts();
+        let slabs = TestSlabs::<u32>::new(c);
+        let saved = Some(ALIGN - 256);
+        let t = slabs.place_aligned(256, 256, TIGHT_ALIGN_FLOOR, saved, || Some(1)).unwrap();
+        let big = slabs.place_aligned(ALIGN, ALIGN, ALIGN, None, || unreachable!()).unwrap();
+        assert_eq!((t.1, big.1), (0, ALIGN));
+        // The 256 B range goes back beside the gap [256, 64 KiB) the copy
+        // above left, and the two coalesce: a 64 KiB copy fits at 0 again,
+        // which is a reused range and must be zeroed first.
+        drop(t);
+        let reused = slabs.place_aligned(ALIGN, ALIGN, ALIGN, None, || unreachable!()).unwrap();
+        assert_eq!((reused.0, reused.1, reused.2), (1, 0, true));
+        // A tight copy inside a free range keeps its leading padding free.
+        drop(big);
+        drop(reused);
+        let tight = slabs.place_aligned(256, 256, TIGHT_ALIGN_FLOOR, saved, || unreachable!()).unwrap();
+        assert_eq!((tight.1, tight.2), (0, true), "the free range at 0 takes it, zeroed");
+        let rest = slabs.place_aligned(ALIGN, ALIGN, ALIGN, None, || unreachable!()).unwrap();
+        assert_eq!((rest.1, rest.2), (ALIGN, true), "the tail past the tight copy stays free");
+    }
+
+    #[test]
+    fn aligned_fit_stops_at_the_heap_and_the_largest_copy() {
+        assert_eq!(fit_aligned(0, 256, TIGHT_ALIGN_FLOOR), Some((0, 256)));
+        assert_eq!(fit_aligned(256, 256, TIGHT_ALIGN_FLOOR), Some((256, 512)));
+        assert_eq!(fit_aligned(100, 256, TIGHT_ALIGN_FLOOR), Some((256, 512)));
+        assert_eq!(fit_aligned(HEAP - 256, 256, TIGHT_ALIGN_FLOOR), Some((HEAP - 256, HEAP)));
+        assert_eq!(fit_aligned(HEAP, 256, TIGHT_ALIGN_FLOOR), None);
+        assert_eq!(fit_aligned(HEAP - LARGEST, LARGEST, ALIGN), Some((HEAP - LARGEST, HEAP)));
+        assert_eq!(fit_aligned(HEAP - ALIGN, LARGEST, ALIGN), None, "a 1 MiB copy needs 1 MiB free");
+        // A copy past `LARGEST` never places, tight or not.
+        let c = counts();
+        let slabs = TestSlabs::<u32>::new(c);
+        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(slabs.place_aligned(LARGEST + 1, 256, TIGHT_ALIGN_FLOOR, Some(1), || unreachable!()).is_none());
+        assert_eq!(c.kept.load(Relaxed), 0, "no heap is made for a copy that does not place");
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies

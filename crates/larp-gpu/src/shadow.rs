@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12Resource};
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -96,6 +96,12 @@ pub(crate) struct Shadow {
     /// whole by `draw::State::heap_buffers`; `0` means never refreshed
     /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
     whole_at: AtomicU64,
+    /// The bytes this copy added to `OWNED_LIVE[1]` / `TAKEN_LIVE[1]` /
+    /// `UPLOADED_LIVE[1]` and gives back at its drop: its length rounded to
+    /// 64 KiB, or the smaller allocation of a tight placement
+    /// (`crate::ownedslab`, `LARP_OPT_TIGHT_ALIGNMENT`). Subtracting the
+    /// rounding instead left those counters above the bytes alive.
+    alloc_size: u64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -1487,18 +1493,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.alloc_size, Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.alloc_size, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.alloc_size, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2000,6 +2006,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             whole_at: AtomicU64::new(0),
+            alloc_size: 0,
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -2054,7 +2061,9 @@ impl Shadow {
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<(Shadow, u64)> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -2062,12 +2071,17 @@ impl Shadow {
         });
         // Else placed with other copies (`crate::ownedslab`).
         let mut needs_zero_bytes = 0u64;
+        let mut alloc_size = size;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, needs_zero, placed) = crate::ownedslab::place(size)?;
+            // The copy's own length, so a tight placement takes the
+            // driver's allocation size for it (not its 64 KiB rounding).
+            let slab = crate::ownedslab::place(len)?;
+            alloc_size = slab.alloc();
+            let needs_zero = slab.needs_zero;
             let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            crate::ownedslab::attach(&buffer, placed);
+                .owned_title_buffer(slab.width, Some((&slab.heap, slab.offset, slab.align, slab.flags)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &slab.heap))?;
+            slab.attach(&buffer);
             if needs_zero {
                 // The title's bytes, not the placement's 64 KiB padding: the
                 // padding lies past `len`, is in no view the title makes and
@@ -2089,15 +2103,16 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.alloc_size = alloc_size;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(alloc_size, Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(alloc_size, Ordering::Relaxed);
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
@@ -2247,12 +2262,15 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let mut needs_zero_bytes = 0u64;
-        let placed_buf = if size > 0 {
-            crate::ownedslab::place(size).and_then(|(heap, offset, needs_zero, placed)| {
+        let mut alloc_size = size;
+        let placed_buf = if len > 0 {
+            crate::ownedslab::place(len).and_then(|slab| {
+                alloc_size = slab.alloc();
+                let needs_zero = slab.needs_zero;
                 let buffer = host()?
-                    .uav_buffer_from(&heap, offset, size)
-                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-                crate::ownedslab::attach(&buffer, placed);
+                    .uav_buffer_from_aligned(&slab.heap, slab.offset, slab.width, slab.align, slab.flags)
+                    .filter(|buffer| crate::poolheap::hold(buffer, &slab.heap))?;
+                slab.attach(&buffer);
                 if needs_zero {
                     // The title's bytes, not the placement's padding (as
                     // `owned_copy` says).
@@ -2273,9 +2291,10 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.alloc_size = alloc_size;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(alloc_size, Ordering::Relaxed);
         Some((shadow, needs_zero_bytes))
     }
 

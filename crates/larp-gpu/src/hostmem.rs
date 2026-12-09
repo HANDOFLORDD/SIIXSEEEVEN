@@ -404,6 +404,9 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// info one (the GPU X-Ray's twelve-pool ledger).
 pub(crate) fn second() {
     if !tracing::enabled!(tracing::Level::DEBUG) && !log_on() {
+        // A release build caps logging at info: one compact line every
+        // [`EVERY`] keeps the copies' ledgers in `play.log`.
+        placements_line();
         return;
     }
     let start = *START.get_or_init(Instant::now);
@@ -417,6 +420,27 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// The placed copies' line, every [`EVERY`]: the tight-align ledger of
+/// `crate::ownedslab` (`LARP_OPT_TIGHT_ALIGNMENT`) in `play.log` at info.
+fn placements_line() {
+    let start = *START.get_or_init(Instant::now);
+    let now = start.elapsed().as_millis() as u64;
+    static AT: AtomicU64 = AtomicU64::new(0);
+    if now < AT.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+        return;
+    }
+    AT.store(now, Ordering::Relaxed);
+    let (live, bytes, saved, total, kept) = crate::ownedslab::tight_stats();
+    if total == 0 {
+        return;
+    }
+    let (bytes, saved, kept) = (bytes >> 20, saved >> 20, kept >> 20);
+    tracing::info!(
+        "larp_gpu::hostmem: ownedslab tight-align: live={live} ({bytes} MB, saved {saved} MB, total_allocs={total}, \
+         slabs_kept={kept} MB)"
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
