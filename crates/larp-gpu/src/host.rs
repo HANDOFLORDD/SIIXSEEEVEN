@@ -15625,7 +15625,7 @@ impl Meter {
                 slow[2] as f64 / 1e3
             );
             {
-                use crate::shadow::SMALL;
+                use crate::shadow::{SMALL, SMALL_BYTES};
                 let taken: [f64; 2] = std::array::from_fn(|i| {
                     SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / line_frames
                 });
@@ -15634,11 +15634,12 @@ impl Meter {
                 });
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
-                     PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
+                     PC's memory ({} MB); per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
                      settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
                      write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
                      copies in the card's memory {:.2}",
                     SMALL[0].load(Ordering::Relaxed),
+                    SMALL_BYTES.load(Ordering::Relaxed) >> 20,
                     taken[0],
                     taken[1],
                     merge[0],

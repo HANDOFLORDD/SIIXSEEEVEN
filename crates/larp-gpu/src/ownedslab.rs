@@ -377,12 +377,6 @@ impl<H> SlabsState<H> {
         Some((idx, at, needs_zero))
     }
 
-    /// [`SlabsState::find_fit_aligned`] on a 64 KiB placement.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn find_fit(&mut self, bytes: u64, allow_reuse: bool) -> Option<(usize, u64, bool)> {
-        self.find_fit_aligned(bytes, ALIGN, allow_reuse)
-    }
-
     fn install_and_take(&mut self, heap: H, bytes: u64) -> (usize, u64) {
         self.counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts: self.counts });

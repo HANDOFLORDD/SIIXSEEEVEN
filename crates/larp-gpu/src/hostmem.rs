@@ -422,8 +422,9 @@ pub(crate) fn second() {
     line(groups, passed);
 }
 
-/// The placed copies' line, every [`EVERY`]: the tight-align ledger of
-/// `crate::ownedslab` (`LARP_OPT_TIGHT_ALIGNMENT`) in `play.log` at info.
+/// The placed copies' line, every [`EVERY`]: the small copies in the PC's
+/// memory alone ([`crate::shadow::SMALL`]) and `crate::ownedslab`'s
+/// tight-align ledger (`LARP_OPT_TIGHT_ALIGNMENT`), in `play.log` at info.
 fn placements_line() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
@@ -432,14 +433,16 @@ fn placements_line() {
         return;
     }
     AT.store(now, Ordering::Relaxed);
+    let small = crate::shadow::SMALL[0].load(Ordering::Relaxed);
+    let small_mb = crate::shadow::SMALL_BYTES.load(Ordering::Relaxed) >> 20;
     let (live, bytes, saved, total, kept) = crate::ownedslab::tight_stats();
-    if total == 0 {
+    if small == 0 && total == 0 {
         return;
     }
     let (bytes, saved, kept) = (bytes >> 20, saved >> 20, kept >> 20);
     tracing::info!(
-        "larp_gpu::hostmem: ownedslab tight-align: live={live} ({bytes} MB, saved {saved} MB, total_allocs={total}, \
-         slabs_kept={kept} MB)"
+        "larp_gpu::hostmem: small L0 mirrored (<1 MiB): count={small} bytes={small_mb} MB | ownedslab tight-align: \
+         live={live} ({bytes} MB, saved {saved} MB, total_allocs={total}, slabs_kept={kept} MB)"
     );
 }
 

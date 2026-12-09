@@ -214,6 +214,19 @@ struct Card {
 /// up to date) in the card's memory and in the PC's only.
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// The bytes of those small copies in the PC's memory alone: their lengths
+/// on 64 KiB, alive ([`SMALL`] counts them; the line in `crate::hostmem`
+/// logs both at info, and `host`'s frame line at debug).
+pub(crate) static SMALL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// [`SMALL_BYTES`]'s term for a copy of `len` bytes: its length on 64 KiB,
+/// the same added when a small copy is made and subtracted when it is let
+/// go, so the counter cannot drift.
+#[inline]
+fn small_bytes(len: u64) -> u64 {
+    len.next_multiple_of(1 << 16)
+}
+
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
 /// a settle: the copy not write-watched, the journal could not say what
 /// the title wrote, no snapshot, more changed runs than a submission
@@ -1506,8 +1519,9 @@ impl Drop for Shadow {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.alloc_size, Ordering::Relaxed);
             }
-        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
+        } else if self.card.is_none() && !window && !self.mapped && small_bytes(self.len) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
+            SMALL_BYTES.fetch_sub(small_bytes(self.len), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -4809,6 +4823,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
+        SMALL_BYTES.fetch_add(small_bytes(len), Ordering::Relaxed);
     }
     shadow.card = card;
     Some(shadow)
@@ -5230,6 +5245,29 @@ mod tests {
         assert!(advance_whole_stamp(&whole_at, u64::MAX));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+    }
+
+    /// `SMALL_BYTES` adds one rounded length at a small copy's making and
+    /// subtracts the same at its drop: the counter never drifts.
+    #[test]
+    fn small_bytes_round_the_same_both_ways() {
+        let lens = [1u64, 0x100, 0x8000, 0x2_0000, CARD_LEAST - 1];
+        let mut live: i64 = 0;
+        for &len in &lens {
+            assert_eq!(small_bytes(len), len.next_multiple_of(1 << 16));
+            assert!(small_bytes(len) >= len);
+            live += small_bytes(len) as i64;
+        }
+        for &len in &lens {
+            live -= small_bytes(len) as i64;
+        }
+        assert_eq!(live, 0, "what the making adds the drop gives back");
+        assert_eq!(small_bytes(1), 1 << 16);
+        assert_eq!(small_bytes(CARD_LEAST - 1), CARD_LEAST);
+        // The rounded length is the one `mirrored` counts by: under the
+        // least size of a copy in the card's memory, and not at it.
+        assert!(small_bytes(CARD_LEAST / 2) < CARD_LEAST);
+        assert!(!(small_bytes(CARD_LEAST) < CARD_LEAST));
     }
 }
 
