@@ -63,6 +63,12 @@ pub(crate) fn opt_staging_large_pool() -> bool {
     env_bool(&ON, "LARP_OPT_STAGING_LARGE_POOL", "staging large-upload pool & warm arena floor")
 }
 
+#[inline]
+pub(crate) fn opt_copy_desc_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_COPY_DESC_FAST", "CopyDescriptorsSimple identical-skip & CPU descriptor cache")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

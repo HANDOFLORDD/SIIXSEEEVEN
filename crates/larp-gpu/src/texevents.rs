@@ -2478,6 +2478,15 @@ fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Fast check: true if `handle` currently has a pending texture-event hold or freed-slot hold.
+/// Two relaxed atomic loads in the common case when no holds are active (the bulk of the
+/// `CopyDescriptorsSimple` calls a frame land on slots with neither).
+#[inline]
+pub(crate) fn slot_has_any_hold(handle: u64) -> bool {
+    (HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
+        || (FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
+}
+
 /// Whether the host slot of the title slot at `handle` keeps showing what
 /// it showed when the title freed the slot ([`slot_freed`]), instead of
 /// being made from the record there now, naming `view` (none: no view, as

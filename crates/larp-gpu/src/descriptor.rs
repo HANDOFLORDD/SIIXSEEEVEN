@@ -180,6 +180,15 @@ pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// True if `(i, generation)` names a currently live view without cloning `View`.
+pub(crate) fn view_is_live(i: u32, generation: u32) -> bool {
+    if generation >> KIND_SHIFT != 0 {
+        return true; // inline CONSTANT, PLACED, or MIP record — zero locks!
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.list.get(i as usize).is_some_and(|&(_, g)| g == generation)
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -1713,6 +1722,41 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// Whether the descriptors at `a` and `b` hold the same `step` bytes, read consistently through
+/// the slots' stripes so a concurrent write that is half done never reads as equal.
+fn same_descriptor(a: u64, b: u64, step: u64) -> bool {
+    match step {
+        32 => read_record::<8>(a) == read_record::<8>(b),
+        16 => read_record::<4>(a) == read_record::<4>(b),
+        _ => false,
+    }
+}
+
+/// Whether a copy into `dst` whose source bytes already equal its own may be skipped whole:
+/// the host slot already shows the record it holds (and no texture event holds it), or the
+/// destination is in a CPU-only title heap the host never mirrors.
+fn identical_copy_may_skip(dst: u64) -> bool {
+    let Some((heap, index)) = shader_slot(dst) else {
+        // A title heap that is not shader-visible: nothing is mirrored from it.
+        return true;
+    };
+    let Some(Some(host)) = heap.host.get() else {
+        return false;
+    };
+    let [tag, i, generation] = read_record::<3>(dst);
+    let key = u64::from(generation) << 32 | u64::from(i);
+    tag == VIEW_TAG
+        && key != 0
+        && host.made_matches(index, key)
+        && !crate::texevents::slot_has_any_hold(dst)
+}
+
+/// Whether a single-descriptor copy from `src` to `dst` may be skipped whole: the bytes are
+/// identical and the destination's host slot already shows them.
+fn copy_one_may_skip(dst: u64, src: u64, step: u64) -> bool {
+    same_descriptor(dst, src, step) && identical_copy_may_skip(dst)
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
@@ -1724,18 +1768,69 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        let fast = crate::perf_flags::opt_copy_desc_fast() && step != 0;
+        // The common case is one descriptor a call: its bytes compared with the destination's
+        // let a copy that changes nothing skip the seqlock, the copy, the mirror and the
+        // table's dirty count.
+        if fast && count == 1 && copy_one_may_skip(dst, src, step) {
+            if let Some(t) = started {
+                crate::xray_deep::record_copy_simple(true, 1, t.elapsed().as_micros() as u64);
+            }
+            return;
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
-        // The only writes into the title's persistent tables.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
+        if fast && count > 1 {
+            // One lookup for the whole range: every slot of it lies in the heap `dst` is in,
+            // or none may be skipped.
+            let dst_heap = shader_slot(dst).filter(|&(h, _)| dst + len <= h.end()).map(|(h, _)| h);
+            let mut any_changed = false;
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let (to, from) = (dst + at, src + at);
+                let unchanged = dst_heap.is_some_and(|heap| {
+                    heap.index(to).is_some_and(|index| {
+                        if !same_descriptor(to, from, step) {
+                            return false;
+                        }
+                        let [tag, i, generation] = read_record::<3>(to);
+                        let key = u64::from(generation) << 32 | u64::from(i);
+                        if tag != VIEW_TAG || key == 0 {
+                            return false;
+                        }
+                        match heap.host.get() {
+                            Some(Some(host)) => {
+                                host.made_matches(index, key)
+                                    && !crate::texevents::slot_has_any_hold(to)
+                            }
+                            _ => false,
+                        }
+                    })
+                });
+                if unchanged {
+                    continue;
+                }
+                any_changed = true;
+                let _writing = writing(to);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy(from as *const u8, to as *mut u8, step as usize) };
+                mirror(to, host::By::Write);
+            }
+            if kind == VIEWS_KIND && any_changed {
+                crate::tablefill::written(dst, len);
+            }
+        } else {
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            }
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
+            // The only writes into the title's persistent tables.
+            if kind == VIEWS_KIND {
+                crate::tablefill::written(dst, len);
+            }
         }
     }
     if let Some(t) = started {
@@ -1895,6 +1990,55 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{normalize_placed_desc, shape_of};
+
+    #[test]
+    fn identical_descriptor_records_are_detected_and_changes_are_not() {
+        use super::{copy_one_may_skip, same_descriptor};
+        // Two heap slots, comfortably aligned, holding the same 32-byte record.
+        let mut a = [0u64; 4];
+        let mut b = [0u64; 4];
+        for i in 0..4 {
+            a[i] = 0x1111_2222_3333_4444 * (i as u64 + 1);
+            b[i] = a[i];
+        }
+        let (pa, pb) = (a.as_ptr() as u64, b.as_ptr() as u64);
+        assert!(same_descriptor(pa, pb, 32), "the same record must read equal");
+        // Neither address is in a shader-visible heap: the copy changes nothing for the host.
+        assert!(copy_one_may_skip(pa, pb, 32), "an identical copy must be skippable");
+        // One word differs: the record changed.
+        b[2] ^= 1;
+        let pb = b.as_ptr() as u64;
+        assert!(!same_descriptor(pa, pb, 32), "a changed record must read different");
+        assert!(!copy_one_may_skip(pa, pb, 32), "a changed record must be written");
+        // Samplers are 16 bytes (the first two words): the change above is past them.
+        assert!(same_descriptor(pa, pb, 16));
+        // Without a known step nothing is taken for equal.
+        assert!(!same_descriptor(pa, pb, 0));
+        assert!(!same_descriptor(pa, pb, 128));
+    }
+
+    #[test]
+    fn view_is_live_handles_inline_records_lock_free_and_detects_stale_generations() {
+        use super::{view_is_live, KIND_SHIFT, VIEWS};
+        use super::{CONSTANT, MIP, PLACED};
+        // Inline records (CONSTANT, PLACED, MIP) name their view whole: always live.
+        for kind in [CONSTANT, PLACED, MIP] {
+            assert!(view_is_live(u32::MAX, kind << KIND_SHIFT), "inline kind {kind}");
+        }
+        // A table entry that is not there is not live.
+        let index = {
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            views.list.len() as u32
+        };
+        assert!(!view_is_live(index, 1));
+        // An entry pushed at a generation is live there and stale one above.
+        {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            views.list.push((super::View::Constant(1, 1), 7));
+        }
+        assert!(view_is_live(index, 7), "a live entry's generation");
+        assert!(!view_is_live(index, 8), "a stale generation");
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

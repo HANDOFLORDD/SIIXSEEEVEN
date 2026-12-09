@@ -143,6 +143,11 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+    /// View heaps: made on first use, a CPU-only (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) heap of
+    /// [`CPU_CACHE_SLOTS`] descriptors keeping the last descriptor made for each view key, so a
+    /// view made again is copied into its slot instead of being built again. D3D12 forbids
+    /// copying *from* a shader-visible heap, hence a heap of its own.
+    cpu_cache: std::sync::OnceLock<Option<CpuDescCache>>,
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -151,6 +156,79 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// Descriptors of a view heap's CPU-only cache (`HostHeap::cpu_cache`): 8,192 slots of 32 bytes
+/// (256 KiB of system memory).
+const CPU_CACHE_SLOTS: usize = 8192;
+/// Shards of the cache's entries, so makings of slots on several recording threads rarely meet
+/// on one lock.
+const CPU_CACHE_SHARDS: usize = 16;
+const CPU_CACHE_PER_SHARD: usize = CPU_CACHE_SLOTS / CPU_CACHE_SHARDS;
+
+/// One cache slot: the view key and host resource its descriptor was made for.
+#[derive(Clone, Copy, Default)]
+struct CpuEntry {
+    key: u64,
+    host_res_raw: usize,
+    shift: u32,
+    valid: bool,
+}
+
+/// A view heap's CPU-only descriptor cache: a `D3D12_DESCRIPTOR_HEAP_FLAG_NONE` heap (D3D12
+/// allows `CopyDescriptorsSimple` only from a heap that is not shader-visible) of
+/// [`CPU_CACHE_SLOTS`] descriptors, direct-mapped by view key. A view of a resource made again
+/// is copied into its slot from here instead of built again (`CreateShaderResourceView` /
+/// `CreateUnorderedAccessView`), and its resource and shader shift are kept as before.
+struct CpuDescCache {
+    /// The heap the descriptors live in (kept for their lifetime).
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    step: u32,
+    shards: Box<[Mutex<[CpuEntry; CPU_CACHE_PER_SHARD]>]>,
+}
+
+/// The cache slot `key` maps to: direct-mapped, spread by xor-folding the key's high bits down.
+fn cpu_cache_slot(key: u64) -> usize {
+    ((key ^ (key >> 17)) & (CPU_CACHE_SLOTS as u64 - 1)) as usize
+}
+
+/// Whether `entry` holds the descriptor of `key` for the host resource `res_raw`.
+fn cpu_entry_matches(entry: &CpuEntry, key: u64, res_raw: usize) -> bool {
+    entry.valid && entry.key == key && entry.host_res_raw == res_raw
+}
+
+impl CpuDescCache {
+    fn new() -> Option<Self> {
+        let host = host()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain heap creation; the heap is dropped with this cache.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: CPU_CACHE_SLOTS as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .ok()?;
+        // SAFETY: a live heap.
+        let (cpu, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(kind),
+            )
+        };
+        let shards = (0..CPU_CACHE_SHARDS)
+            .map(|_| Mutex::new([CpuEntry::default(); CPU_CACHE_PER_SHARD]))
+            .collect();
+        Some(Self { _heap: heap, cpu, step, shards })
+    }
+
+    /// The CPU handle of cache slot `slot`.
+    fn handle(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + slot * self.step as usize }
+    }
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,6 +660,7 @@ impl HostHeap {
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            cpu_cache: std::sync::OnceLock::new(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1678,6 +1757,14 @@ impl HostHeap {
         }
     }
 
+    /// Whether slot `index` was last made from the record key `key` under
+    /// [`HostHeap::make_from`]: the slot already shows that record.
+    pub(crate) fn made_matches(&self, index: u32, key: u64) -> bool {
+        self.made
+            .get(index as usize)
+            .is_some_and(|made| made.load(std::sync::atomic::Ordering::Relaxed) == key)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -1700,6 +1787,91 @@ impl HostHeap {
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
         self.make_from(index, handle, by, false)
+    }
+
+    /// [`make`] for a title slot: a view of a resource with a host copy is
+    /// built once per (view key, host resource) into a CPU-only cache slot
+    /// and copied into the slot from there afterwards. Falls back to
+    /// [`make`] for every other view.
+    fn make_cached(&self, key: u64, view: &View, index: u32) -> Option<(Kept, u32)> {
+        match self.cache_make(key, view, index) {
+            Some(made) => made,
+            None => make(view, self.cpu(index)),
+        }
+    }
+
+    /// [`HostHeap::make_cached`]'s cache path: `Some(made)` where the view
+    /// is one the cache keeps (`made` as [`make`]'s, `None` where it cannot
+    /// be made), `None` where it is not.
+    ///
+    /// D3D12 allows `CopyDescriptorsSimple` only from a heap that is not
+    /// shader-visible: the descriptors kept are made into `cpu_cache`'s own
+    /// `D3D12_DESCRIPTOR_HEAP_FLAG_NONE` heap. A cache entry matches only
+    /// when BOTH the view key (its table entry and generation) and the live
+    /// host `ID3D12Resource` are identical, so the descriptor copied is the
+    /// one [`make`] would build.
+    fn cache_make(&self, key: u64, view: &View, index: u32) -> Option<Option<(Kept, u32)>> {
+        if !crate::perf_flags::opt_copy_desc_fast() || key == 0 || self.sampler {
+            return None;
+        }
+        let (r, unordered) = match view {
+            View::Shader(r, _) => (*r, false),
+            View::Unordered(r, _, _) => (*r, true),
+            _ => return None,
+        };
+        // Texture events have their own making; a structure view's descriptor
+        // names the top level at its address; a buffer view's reads title
+        // memory that moves. An unordered view of a depth texture's twin is
+        // made of the twin: left to `make`.
+        if r == 0
+            || crate::texevents::takes(view)
+            || super::structure_address(view).is_some()
+            || (unordered
+                && (crate::resource::twin_resource(r as crate::object::This).is_some()
+                    || crate::resource::twin_plane_resource(r as crate::object::This).is_some()))
+        {
+            return None;
+        }
+        let copy = crate::resource::host_copy(r as crate::object::This)?;
+        let res = copy.texture.clone();
+        let res_raw = windows::core::Interface::as_raw(&res) as usize;
+        let host = host()?;
+        let cache = self.cpu_cache.get_or_init(CpuDescCache::new).as_ref()?;
+        let slot = cpu_cache_slot(key);
+        let mut shard = cache.shards[slot / CPU_CACHE_PER_SHARD]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = &mut shard[slot % CPU_CACHE_PER_SHARD];
+        let at = cache.handle(slot);
+        if cpu_entry_matches(entry, key, res_raw) {
+            // SAFETY: our CPU-only cache heap and a slot of the shader-visible heap; the same
+            // heap type. The cached descriptor is the one `make` built of this key.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(index),
+                    at,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                )
+            };
+            let shift = entry.shift;
+            drop(shard);
+            return Some(Some((Some(res), shift)));
+        }
+        let Some((kept, shift)) = make(view, at) else {
+            return Some(None);
+        };
+        *entry = CpuEntry { key, host_res_raw: res_raw, shift, valid: true };
+        // SAFETY: as above; the descriptor just made at the cache slot.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                1,
+                self.cpu(index),
+                at,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            )
+        };
+        Some(Some((kept, shift)))
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1766,6 +1938,20 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        // A title write (or a drain) of the record the slot was last made from, whose view is
+        // still live: nothing changes, so neither a clone of the view nor a texture-event
+        // question is needed. `By::Write` and `By::Drain` never use the returned view.
+        if crate::perf_flags::opt_copy_desc_fast()
+            && !again
+            && !for_draw
+            && tag == VIEW_TAG
+            && key != 0
+            && prev_made == key
+            && super::view_is_live(i, generation)
+        {
+            crate::texevents::record_as_made(handle);
+            return None;
+        }
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
@@ -1999,7 +2185,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                self.make_cached(key, &view, index)
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -4414,6 +4600,33 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_descriptor_cache_slots_stay_in_range_and_spread() {
+        use super::{cpu_cache_slot, CPU_CACHE_SLOTS};
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 1u64..=64 {
+            let key = (u64::from(i) << 32) | i;
+            let slot = cpu_cache_slot(key);
+            assert!(slot < CPU_CACHE_SLOTS);
+            seen.insert(slot);
+        }
+        // Consecutive keys of a table (their low word counts up) land apart.
+        assert!(seen.len() > 16, "the mapping must spread keys: {seen:?}");
+        assert_eq!(cpu_cache_slot(0), 0);
+    }
+
+    #[test]
+    fn cpu_descriptor_cache_entry_matches_only_key_and_resource() {
+        use super::{cpu_entry_matches, CpuEntry};
+        let entry = CpuEntry { key: 0x0000_0007_0000_0011, host_res_raw: 0x1234, shift: 4, valid: true };
+        assert!(cpu_entry_matches(&entry, entry.key, entry.host_res_raw));
+        // Another view key, or another live resource, is another descriptor.
+        assert!(!cpu_entry_matches(&entry, entry.key + 1, entry.host_res_raw));
+        assert!(!cpu_entry_matches(&entry, entry.key, entry.host_res_raw + 1));
+        // An empty slot matches nothing, even at key 0.
+        assert!(!cpu_entry_matches(&CpuEntry::default(), 0, 0));
+    }
 
     /// Every word a table's list can name lies below `CONSTANTS_REACH`
     /// (`OPT_V3_TRUST_HEAP_CBV_REACH`): the heap view's end is its start plus
