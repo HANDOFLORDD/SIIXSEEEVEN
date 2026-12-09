@@ -933,6 +933,31 @@ impl Structure {
     }
 }
 
+/// The post-build size slots a build leaves on [`Structure`]: its full build's
+/// (`compacted`) and, for an update, its newest update's (`updated`).
+///
+/// `updating`: an update keeps the structure's full-build qword and takes
+/// `slot` as its newest update's. `rehydrate_compact`: a static bottom level
+/// the layer rehydrated and built with `ALLOW_COMPACTION` of its own, whose
+/// size [`RehydrateSized`] reads once the list that built it has run; the
+/// structure keeps no slot, so the `64 KiB` post-build buffer is freed with
+/// that list instead of being pinned for the structure's life (the title never
+/// asked for the size). Otherwise the build keeps its own qword.
+fn structure_compacted_slot<T>(
+    updating: bool,
+    rehydrate_compact: bool,
+    existing: Option<T>,
+    slot: Option<T>,
+) -> (Option<T>, Option<T>) {
+    if updating {
+        (existing, slot)
+    } else if rehydrate_compact {
+        (None, None)
+    } else {
+        (slot, None)
+    }
+}
+
 /// A layer buffer the host builds of one call write their compacted sizes into
 /// (D3D12 post-build information), a qword a structure built with `ALLOW_COMPACTION`: mapped,
 /// zero until the card has written it. Held by the structures whose sizes it has (read at a
@@ -3053,7 +3078,20 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 
 #[cfg(test)]
 mod rehydrate_compact_tests {
-    use super::{ALLOW_COMPACTION, ALLOW_UPDATE, compact_eligible, compact_on, worth_compacting};
+    use super::{
+        ALLOW_COMPACTION, ALLOW_UPDATE, compact_eligible, compact_on, structure_compacted_slot, worth_compacting,
+    };
+
+    #[test]
+    fn a_rehydrated_compacted_structure_keeps_no_post_build_slot() {
+        // (the layer's own compaction: RehydrateSized reads the size once the
+        // list has run, and the 64 KiB read-back buffer is freed with it)
+        assert_eq!(structure_compacted_slot(false, true, None, Some(7)), (None, None));
+        // (the title's own build keeps the qword its size queries read)
+        assert_eq!(structure_compacted_slot(false, false, None, Some(7)), (Some(7), None));
+        // (an update keeps the full build's qword and takes its own)
+        assert_eq!(structure_compacted_slot(true, false, Some(3), Some(7)), (Some(3), Some(7)));
+    }
 
     #[test]
     fn only_static_bottom_levels_are_compacted() {
@@ -3495,7 +3533,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+                structure_compacted_slot(updating, job.rehydrate_compact, m.get(&job.dest).and_then(|s| s.compacted.clone()), slot);
             put(
                 m,
                 job.dest,
@@ -5296,6 +5334,21 @@ pub(crate) fn report(frames: f64) {
         per(C_REHYDRATE_STALE),
         PENDING.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
+    // With the sums on only (diagnostics): the compacted count and the memory
+    // they gave back, once a minute, without the debug line above.
+    if c[C_REHYDRATE_COMPACTED] > 0 {
+        static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            *said = Some(std::time::Instant::now());
+            drop(said);
+            tracing::info!(
+                compacted = c[C_REHYDRATE_COMPACTED],
+                reclaimed_mb = c[C_REHYDRATE_SAVED_BYTES] as f64 / (1 << 20) as f64,
+                "host ray tracing: streamed static structures compacted (LARP_OPT_RT_REHYDRATE_COMPACT)"
+            );
+        }
+    }
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
