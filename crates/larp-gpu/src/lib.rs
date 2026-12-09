@@ -84,6 +84,7 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 mod fillclose;
+mod foldsends;
 mod formatviews;
 mod halves;
 pub mod hdr;

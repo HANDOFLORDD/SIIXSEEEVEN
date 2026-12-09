@@ -8100,6 +8100,9 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
+                // Flush any folded texture uploads first, then execute in its own
+                // call so D3D12 decays copied buffers back to COMMON.
+                self.send_held(crate::foldsends::n::FLUSH_OWN);
                 crate::submits::record_list(crate::submits::Why::Readback);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8211,6 +8214,9 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
+                // Flush any folded texture uploads first, then execute in its own
+                // call so D3D12 decays copied buffers back to COMMON.
+                self.send_held(crate::foldsends::n::FLUSH_OWN);
                 crate::submits::record_list(crate::submits::Why::Readback);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8637,8 +8643,8 @@ impl Host {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        if let Some(t) = ecl_t {
+                        if self.send_ahead(list.cast()?) && let Some(t) = ecl_t {
+                            // (When held, the submission's own ExecuteCommandLists counts it.)
                             crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::TexUpload, t.elapsed().as_micros() as u64);
                         }
                         Ok(())
@@ -8653,7 +8659,7 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            self.ahead_sent();
         }
         // Until this submission has finished (it is counted started).
         let mut sent_arenas = Vec::new();
@@ -9054,8 +9060,8 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    if let Some(t) = ecl_t {
+                    if self.send_ahead(list.cast()?) && let Some(t) = ecl_t {
+                        // (When held, the submission's own ExecuteCommandLists counts it.)
                         crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::MipCopy, t.elapsed().as_micros() as u64);
                     }
                     Ok(())
@@ -9080,7 +9086,7 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        self.ahead_sent();
         // Until this submission has finished (it is counted started).
         crate::texevents::sent_uploads(number, &batch.arenas);
         for buffer in batch.buffers {
@@ -9172,8 +9178,8 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    if let Some(t) = ecl_t {
+                    if self.send_ahead(list.cast()?) && let Some(t) = ecl_t {
+                        // (When held, the submission's own ExecuteCommandLists counts it.)
                         crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::ObjSend, t.elapsed().as_micros() as u64);
                     }
                     Ok(())
@@ -9185,7 +9191,7 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        self.ahead_sent();
         // Until this submission has finished (it is counted started).
         for u in uploads {
             if u.arena.is_none() {
@@ -9545,6 +9551,9 @@ impl Host {
                         }
                     }
                     crate::cardzones::layer_close(list);
+                    // Execute in its own call so D3D12 decays dirty buffers back to
+                    // COMMON before the submission's title lists read or copy them.
+                    self.send_held(crate::foldsends::n::FLUSH_OWN);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
@@ -9587,6 +9596,9 @@ impl Host {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
+                    // Execute in its own call so copied src/dst buffers decay back
+                    // to COMMON before the submission's title lists run.
+                    self.send_held(crate::foldsends::n::FLUSH_OWN);
                     crate::submits::record_list(crate::submits::Why::CopyBack);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -9853,6 +9865,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                self.send_held(crate::foldsends::n::FLUSH_OWN);
                 let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 if let Some(t) = ecl_t {
@@ -10006,6 +10019,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                self.send_held(crate::foldsends::n::FLUSH_FETCH);
                 let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                 graphics.ExecuteCommandLists(&lists);
                 if let Some(t) = ecl_t {
@@ -10450,6 +10464,7 @@ impl Host {
                     }
                     list.Close()?;
                     crate::submits::record_list(crate::submits::Why::CopyBack);
+                    self.send_held(crate::foldsends::n::FLUSH_FETCH);
                     let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     if let Some(t) = ecl_t {
@@ -10550,6 +10565,9 @@ impl Host {
     /// that puts the pictures the generation read back to their states of
     /// rest. A wait on the card only: the CPU does not wait.
     pub(crate) fn wait_own(&self, fence: &ID3D12Fence, value: u64) {
+        // The wait is a place in the queue: held lists of the layer's go
+        // ahead of it, never behind.
+        self.send_held(crate::foldsends::n::FLUSH_OWN);
         // SAFETY: our graphics queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) } {
             fail(format_args!("the graphics queue could not be told to wait for frame generation's fence ({e})"));
@@ -10891,10 +10909,56 @@ impl Host {
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
             return;
         }
+        // Lists held for a submission's call have not gone yet: the signal is
+        // owed to its own ExecuteCommandLists ([`crate::foldsends::close`]).
+        if crate::foldsends::owe_signal() {
+            return;
+        }
         match self.signal(submitted, crate::queues::GRAPHICS) {
             Ok(value) => self.sends_at.store(value, Ordering::Release),
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
+    }
+
+    /// A list of the layer's own for the graphics queue ahead of a
+    /// submission's lists: held for the submission's own call while this
+    /// thread prepares one (`LARP_FOLD_SENDS`), else sent now. Returns
+    /// whether it went now (for the X-Ray recording at the call site).
+    fn send_ahead(&self, list: ID3D12CommandList) -> bool {
+        let Some(list) = crate::foldsends::hold(list) else {
+            return false;
+        };
+        // SAFETY: a closed list and our queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list)]) };
+        true
+    }
+
+    /// After [`Host::send_ahead`]: the card's clock is told of the send,
+    /// unless the list is held (the submission's send tells it).
+    fn ahead_sent(&self) {
+        if !crate::foldsends::holding() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+    }
+
+    /// Before other work this thread sends the graphics queue: the lists
+    /// held for a submission's call (`LARP_FOLD_SENDS`) go first, in a call
+    /// of their own; `why` (`crate::foldsends::n`) counts it.
+    fn send_held(&self, why: usize) {
+        self.send_held_lists(crate::foldsends::flush(why));
+    }
+
+    /// Held lists sent to the graphics queue in one call of their own.
+    fn send_held_lists(&self, lists: Vec<ID3D12CommandList>) {
+        if lists.is_empty() {
+            return;
+        }
+        let lists: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
+        crate::submitzones::host(|| {
+            // SAFETY: closed lists and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists) };
+        });
+        self.card_sent(crate::queues::GRAPHICS);
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -10925,6 +10989,8 @@ impl Host {
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
+        // Tile mappings wait for nothing sent earlier: held lists go first.
+        self.send_held(crate::foldsends::n::FLUSH_TILES);
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
@@ -11204,6 +11270,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
+            self.send_held(crate::foldsends::n::FLUSH_OWN);
             let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             if let Some(t) = ecl_t {
@@ -11431,6 +11498,20 @@ impl Host {
         }
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
+        }
+        // The layer's sends ahead of this submission (`LARP_FOLD_SENDS`) are
+        // held while it is prepared and go as its first lists: open the
+        // holder here, before `object_send`/`texture_send` queue theirs.
+        let folding = late && queue == crate::queues::GRAPHICS && crate::foldsends::on();
+        if folding {
+            let (left, owed) = crate::foldsends::open();
+            self.send_held_lists(left);
+            if owed {
+                match self.signal(&mut submitted, crate::queues::GRAPHICS) {
+                    Ok(value) => self.sends_at.store(value, Ordering::Release),
+                    Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
+                }
+            }
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
@@ -11776,6 +11857,19 @@ impl Host {
         crate::submits::record_lists(lists.len());
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            // The lists held for this submission go first, in its own call,
+            // and each group's end moves with them.
+            let owed = folding && {
+                let (held, owed) = crate::foldsends::close();
+                if !held.is_empty() {
+                    let k = held.len();
+                    lists.splice(0..0, held.into_iter().map(Some));
+                    for end in ends.iter_mut() {
+                        *end += k;
+                    }
+                }
+                owed
+            };
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11799,6 +11893,11 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if owed {
+                // The held lists' send is behind the first group's signal: the
+                // compute queue goes behind that ([`Host::compute_lists`]).
+                self.sends_at.store(marks.first().copied().unwrap_or(fence), Ordering::Release);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -15638,6 +15737,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::foldsends::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
