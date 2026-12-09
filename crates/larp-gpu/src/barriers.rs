@@ -337,6 +337,37 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// The barrier that takes the subresources `sub` of `texture` from the common
+/// layout to the unordered access one, for a shader of the layer's that
+/// writes them (the scratch target DLSS fills for `crate::sharpen`).
+pub(crate) fn to_unordered(texture: &ID3D12Resource, sub: [u32; 6]) -> Texture {
+    use windows::core::Interface;
+    Texture {
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+        layout: [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+        resource: texture.as_raw(),
+        sub,
+        flags: 0,
+    }
+}
+
+/// The barrier that takes the subresources `sub` of `texture` back from the
+/// unordered access layout to the common one, with the read a shader of the
+/// layer's makes of what was written: the write is ordered before the read
+/// (DLSS's evaluation before `crate::sharpen`'s NIS).
+pub(crate) fn from_unordered(texture: &ID3D12Resource, sub: [u32; 6]) -> Texture {
+    use windows::core::Interface;
+    Texture {
+        sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON],
+        resource: texture.as_raw(),
+        sub,
+        flags: 0,
+    }
+}
+
 /// Diagnostics (the pass recorder's and the capture's copies inside a
 /// title list): the two barriers around a copy out of the first
 /// subresource of title texture `texture` where a command of the title's

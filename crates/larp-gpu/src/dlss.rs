@@ -1729,6 +1729,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
+        let hdr = ctx.flags & FFX_HDR != 0;
+        // DLSS can write our sharpening scratch target directly: the title's
+        // output is then NIS's alone to write, with no copy of it
+        // (`LARP_OPT_NIS_DIRECT`, `crate::sharpen::prepare_direct`).
+        let direct = crate::sharpen::prepare_direct(list, out, hdr);
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1743,7 +1748,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", direct.as_ref().map_or(out, |target| target.as_raw()));
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1763,15 +1768,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
-        // NGX left the list in a state of its own.
-        state.after_foreign(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some(target) = direct {
+                crate::sharpen::record_direct(list, target, out, hdr);
+            } else {
+                // The output is copied and sharpened back into it: the pass
+                // gave up, a strength is not asked, or `LARP_OPT_NIS_DIRECT=0`.
+                crate::sharpen::record(list, out, hdr);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -1793,8 +1802,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            if let Some(target) = direct {
+                // Our scratch target was in the unordered access layout for
+                // the evaluation that failed: back to the common one.
+                crate::sharpen::abort_direct(list, target);
+            }
             once_failed("evaluating", result);
         }
+        // NGX, and the sharpening pass behind it, left the list in a state of
+        // its own: the title's next draw or dispatch sets its own again. One
+        // call, whichever of the paths above ran (it was two, back to back).
+        state.after_foreign(list);
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {

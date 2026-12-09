@@ -11,26 +11,33 @@
 //! FidelityFX (7). Off
 //! by default, as on the console.
 //!
-//! # The pass ([`record`])
+//! # The pass ([`prepare_direct`] and [`record_direct`], or [`record`])
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
-//! sharpening alone on its own cards (DLSS runs on no other), compiled by
-//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
-//! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
-//! title's output, so the output's first subresource is copied into a
-//! texture of ours (made for its size and format, again when they change)
-//! and NIS writes from that back into the output. The output stands in the
+//! sharpening alone on its own cards (DLSS runs on no other). It is built
+//! by `dxc.exe` at build time as an SM 6.2 half-precision shader
+//! (`LARP_OPT_NIS_FP16`, where the host's device supports 16-bit shader
+//! operations), else by `D3DCompile` at the first pass
+//! (`crate::host::compile`, cs_5_1; NIS's HLSL 5 path takes both compilers
+//! it may be, Microsoft's and Wine's vkd3d-shader).
+//!
+//! NIS reads one texture and writes another. With `LARP_OPT_NIS_DIRECT` (on
+//! by default) a texture of ours (made for the output's size and format,
+//! again when they change) is DLSS's own output: it is taken to the
+//! unordered access layout around the evaluation, and a single barrier back
+//! to the common layout after it orders DLSS's write before NIS's read,
+//! which sharpens it straight into the title's output. The output keeps the
 //! unordered access layout the title hands it in (`crate::dlss` `output`):
-//! it is taken to the copy's layout and back around the copy, and NIS
-//! writes it there. Our texture rests in the common layout, which holds
-//! the shader's read, and is taken to the copy's layout and back around
-//! the copy; those barriers order the copy after the previous pass's read
-//! and before this one's. Root
-//! signature, pipeline and the shader-visible heap of the two views are
+//! no copy of it, and no barrier on it. With a strength of 0, or
+//! `LARP_OPT_NIS_DIRECT=0`, [`record`] takes the older way: the output's
+//! first subresource is copied into our texture, and NIS writes from that
+//! back into the output.
+//!
+//! Root signature, pipeline and the shader-visible heap of the two views are
 //! ours; the title's next draw or dispatch sets its own again
-//! (`crate::draw::State::after_foreign`, as after NGX).
+//! (`crate::draw::State::after_foreign`, once, called by `crate::dlss`
+//! after this pass, as after NGX).
 //!
 //! The mode follows the context's FFX_HDR. With it the upscaler's output
 //! is linear and scene-referred (the title's tone mapping comes after it):
@@ -72,6 +79,53 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
+/// Whether a switch's value turns its pass off: `0`, `false`, `off` or `no`,
+/// trimmed (`set LARP_OPT_NIS_DIRECT=0 ` in a `.cmd` keeps the space).
+fn off(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// `LARP_OPT_NIS_DIRECT`, on unless set to `0`, `false`, `off` or `no`: DLSS
+/// writes our scratch texture directly and NIS sharpens it into the title's
+/// output, with no copy of the output.
+fn nis_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !off(std::env::var_os("LARP_OPT_NIS_DIRECT").as_deref());
+        tracing::info!(on, "sharpening: direct NIS from DLSS's output (LARP_OPT_NIS_DIRECT)");
+        on
+    })
+}
+
+/// `LARP_OPT_NIS_FP16`, on unless set to `0`, `false`, `off` or `no`: NVSharpen
+/// built at build time by `dxc.exe` as an SM 6.2 half-precision shader, where
+/// the host supports 16-bit shader operations.
+fn nis_fp16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !off(std::env::var_os("LARP_OPT_NIS_FP16").as_deref());
+        tracing::info!(on, "sharpening: NVSharpen in half precision (LARP_OPT_NIS_FP16)");
+        on
+    })
+}
+
+/// Whether the host device's shaders may use 16-bit operations
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
+fn native_16bit_ops(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok() && options.Native16BitShaderOpsSupported.as_bool()
+}
+
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 
@@ -90,11 +144,16 @@ const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
+/// Set when an evaluation that wrote our scratch target failed: the direct
+/// path is then given up for the run, and DLSS writes the title's output as
+/// it did before, which is copied for NIS (one copy a frame is worth less
+/// than an upscaler that fails).
+static DIRECT_GAVE_UP: AtomicBool = AtomicBool::new(false);
 /// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
 /// whether it was HDR.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
-/// Passes recorded since the last report; copies of the output made since
+/// Passes recorded since the last report; textures of the output made since
 /// the start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -303,8 +362,40 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+        #[cfg(nis_fp16_dxil)]
+        if nis_fp16_enabled() && native_16bit_ops(device) {
+            match self.make_fp16(device, hdr) {
+                Ok(pipeline) => {
+                    tracing::info!("sharpening: NIS pipeline built (fp16=true, cs_6_2)");
+                    return Ok(pipeline);
+                }
+                Err(e) => tracing::warn!(
+                    "sharpening: the half-precision NIS pipeline could not be made ({e}); its cs_5_1 path is used"
+                ),
+            }
+        }
         use windows::core::s;
         let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        // SAFETY: the description points at the live code and root
+        // signature through the call.
+        let pipeline = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        }?;
+        tracing::info!("sharpening: NIS pipeline built (fp16=false, cs_5_1)");
+        Ok(pipeline)
+    }
+
+    /// The pipeline of the build-time SM 6.2 half-precision shaders
+    /// (`LARP_OPT_NIS_FP16`; `build.rs` compiled them with `dxc.exe`).
+    #[cfg(nis_fp16_dxil)]
+    fn make_fp16(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+        const SDR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nis_sharpen_sdr_fp16.dxil"));
+        const HDR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nis_sharpen_hdr_fp16.dxil"));
+        let code = if hdr { HDR } else { SDR };
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -339,7 +430,9 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            // DLSS may write it directly (`prepare_direct`), as an unordered
+            // access view; `usable` has already said the format takes one.
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -359,7 +452,7 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                give_up(format!("a texture of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
                 return None;
             }
         };
@@ -371,7 +464,8 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            direct = nis_direct_enabled(),
+            "sharpening: NVIDIA Image Scaling on DLSS's picture; a texture of the output's size and format made"
         );
         *copy = Some(made.clone());
         Some(made)
@@ -392,12 +486,132 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
+/// What a direct pass writes into: DLSS's output went to our scratch texture
+/// (in the unordered access layout) rather than the title's, and NIS
+/// sharpens that into the title's output ([`record_direct`]).
+pub(crate) struct DirectTarget {
+    copy: ID3D12Resource,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    strength: f32,
+}
+
+impl DirectTarget {
+    /// Our scratch texture, as DLSS's `Output`.
+    pub(crate) fn as_raw(&self) -> *mut c_void {
+        self.copy.as_raw()
+    }
+}
+
+/// Before the upscaler's evaluation (`LARP_OPT_NIS_DIRECT`, on by default):
+/// takes our scratch texture to the unordered access layout, where the
+/// evaluation writes it, and hands it back as that evaluation's output.
+/// None: the evaluation writes the title's output, and [`record`] copies it.
+pub(crate) fn prepare_direct(list: &HostList, output: *mut c_void, hdr: bool) -> Option<DirectTarget> {
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    HDR.store(hdr, Relaxed);
+    let strength = strength();
+    if !nis_direct_enabled() || strength <= 0.0 || GIVEN_UP.get().is_some() || DIRECT_GAVE_UP.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: the host texture of the title's output, alive while the
+    // title's resource is, through this call.
+    let output = (unsafe { ID3D12Resource::from_raw_borrowed(&output) })?;
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    // Made before the evaluation: one that cannot be gives the pass up here,
+    // and the evaluation writes the title's output as before.
+    pass.pipeline(&host.device, hdr)?;
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    let copy = pass.copy(&host.device, &desc, hdr)?;
+    crate::barriers::record_textures(&list.list, &[crate::barriers::to_unordered(&copy, FIRST)]);
+    // The list's run keeps it: DLSS writes it after this call returns.
+    list.keep(&copy);
+    Some(DirectTarget {
+        copy,
+        width: desc.Width as u32,
+        height: desc.Height,
+        format: desc.Format,
+        strength,
+    })
+}
+
+/// Behind a successful evaluation: DLSS wrote `target`'s scratch texture. It
+/// goes back to the common layout, in one barrier that orders DLSS's write
+/// before NIS's read of it, and NIS sharpens it into the title's output,
+/// which keeps the unordered access layout the title handed it in: no copy
+/// of the output, and no barrier on it.
+pub(crate) fn record_direct(list: &HostList, target: DirectTarget, output: *mut c_void, hdr: bool) {
+    // Before anything below can fail: the scratch texture does not stay in
+    // the unordered access layout, whatever happens.
+    crate::barriers::record_textures(&list.list, &[crate::barriers::from_unordered(&target.copy, FIRST)]);
+    // SAFETY: the host texture of the title's output, alive while the
+    // title's resource is, through this call.
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    let Some(host) = crate::host::host() else { return };
+    let Some(pass) = pass(&host.device) else { return };
+    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let (width, height) = (target.width, target.height);
+    let constants = config(target.strength, width, height, hdr);
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: target.format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: target.format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "NIS sharpening (ours): DLSS's picture sharpened in place, no copy".to_owned());
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap; the output, live, and our
+    // texture, which the list keeps; our heap, root signature and pipeline,
+    // live as long as the process; constants of the root signature's count.
+    unsafe {
+        host.device.CreateShaderResourceView(&target.copy, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(&target.copy), "as NIS's view of the upscaled picture");
+        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the sharpened picture");
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(pipeline);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+    }
+    PASSES.fetch_add(1, Relaxed);
+}
+
+/// After a failed evaluation: the scratch texture [`prepare_direct`] left in
+/// the unordered access layout goes back to the common one, and the direct
+/// path is given up for the run ([`DIRECT_GAVE_UP`]): the title's output is
+/// copied and sharpened back into it as before.
+pub(crate) fn abort_direct(list: &HostList, target: DirectTarget) {
+    crate::barriers::record_textures(&list.list, &[crate::barriers::from_unordered(&target.copy, FIRST)]);
+    if !DIRECT_GAVE_UP.swap(true, Relaxed) {
+        tracing::warn!(
+            "sharpening: an upscaler evaluation that wrote our scratch target failed; its output is copied and \
+             sharpened back as before for the rest of the run (LARP_OPT_NIS_DIRECT=0 says so from the start)"
+        );
+    }
+}
+
 /// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+pub(crate) fn record(list: &HostList, output: *mut c_void, hdr: bool) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -461,7 +675,6 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
     list.keep(&copy);
-    state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }
 
@@ -495,11 +708,29 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
-         output made{}",
+        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; direct {}; since the start {} \
+         textures of the output made{}",
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
+        if nis_direct_enabled() && !DIRECT_GAVE_UP.load(Relaxed) { "on" } else { "off" },
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::off;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_switch_is_off_only_for_zero_false_off_or_no() {
+        for text in ["0", "false", "FALSE", "off", " no ", "\t0\r\n"] {
+            assert!(off(Some(OsStr::new(text))), "{text:?}");
+        }
+        for text in ["", "1", "on", "yes", "true", "0.5", "noise"] {
+            assert!(!off(Some(OsStr::new(text))), "{text:?}");
+        }
+        assert!(!off(None));
+    }
 }
