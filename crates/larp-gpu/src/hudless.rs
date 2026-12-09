@@ -87,6 +87,47 @@ struct HudlessTextures {
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
+/// The textures a list still to run reads (frame generation's async compute
+/// pass, and the Direct list that puts them back to rest after it): their
+/// addresses, one entry a holder ([`InFlightGuard`]). A texture here is not
+/// given out again by [`hudless_texture`], however it stands in
+/// [`HUD_PENDING`] and [`HUD_SUBMITTED`].
+static HUD_IN_FLIGHT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Holds a texture out of [`hudless_texture`]'s pick until dropped: the
+/// async pass that read it, and the Direct restore behind it, have finished.
+pub(crate) struct InFlightGuard {
+    addr: usize,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        // (Only ever this one lock: no order to keep against the others.)
+        let mut in_flight = lock(&HUD_IN_FLIGHT);
+        if let Some(at) = in_flight.iter().position(|&a| a == self.addr) {
+            in_flight.swap_remove(at);
+        }
+    }
+}
+
+/// The address of `texture` is held until the guard drops.
+fn mark_addr(addr: usize) -> InFlightGuard {
+    lock(&HUD_IN_FLIGHT).push(addr);
+    InFlightGuard { addr }
+}
+
+/// Marks `texture` as one a list still to run reads: [`hudless_texture`] will
+/// not make a copy into it until the guard is dropped.
+pub(crate) fn mark_in_flight(texture: &ID3D12Resource) -> InFlightGuard {
+    mark_addr(texture.as_raw() as usize)
+}
+
+/// Whether `addr` is a texture a list still to run reads.
+#[cfg(test)]
+fn in_flight_contains(addr: usize) -> bool {
+    lock(&HUD_IN_FLIGHT).contains(&addr)
+}
+
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
@@ -245,12 +286,14 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
+    // A texture a copy still to be presented names is not written over; nor
+    // is one a list still to run reads (frame generation's async pass).
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
+    let in_flight = lock(&HUD_IN_FLIGHT);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at) || in_flight.contains(&at)
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;
@@ -258,7 +301,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
             return Some(textures[pick].clone());
         }
     }
-    drop((pending, submitted));
+    drop((pending, submitted, in_flight));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
 }
@@ -321,4 +364,24 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{in_flight_contains, mark_addr};
+
+    #[test]
+    fn a_texture_in_flight_is_busy_until_its_guard_drops() {
+        assert!(!in_flight_contains(0x1000));
+        let guard = mark_addr(0x1000);
+        assert!(in_flight_contains(0x1000));
+        let other = mark_addr(0x2000);
+        assert!(in_flight_contains(0x1000) && in_flight_contains(0x2000));
+        drop(guard);
+        assert!(!in_flight_contains(0x1000));
+        assert!(in_flight_contains(0x2000));
+        drop(other);
+        assert!(!in_flight_contains(0x2000));
+        // (a guard dropped twice is one release: Drop runs once)
+    }
 }

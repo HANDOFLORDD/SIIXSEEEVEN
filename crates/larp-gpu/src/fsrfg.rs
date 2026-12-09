@@ -246,6 +246,11 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// Whether the runtime may run the optical flow and interpolation on the
+    /// async compute queue ([`crate::dlssfg`]'s `LARP_OPT_ASYNC_FG`): the
+    /// list the generation is recorded into is a compute list then, and
+    /// every resource given is in a compute-legal state.
+    pub allow_async: bool,
 }
 
 impl Context {
@@ -308,7 +313,7 @@ impl Context {
             generation_callback: std::ptr::null(),
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
-            allow_async: false,
+            allow_async: f.allow_async,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,

@@ -10544,6 +10544,22 @@ impl Host {
         true
     }
 
+    /// The graphics queue runs nothing sent to it from here on before `fence`
+    /// has reached `value`, a value not yet signalled: frame generation's
+    /// own compute queue's fence (`crate::dlssfg`), ahead of the Direct list
+    /// that puts the pictures the generation read back to their states of
+    /// rest. A wait on the card only: the CPU does not wait.
+    pub(crate) fn wait_own(&self, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: our graphics queue and a fence of ours.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) } {
+            fail(format_args!("the graphics queue could not be told to wait for frame generation's fence ({e})"));
+        }
+        // The time a list of ours waits here is the generation's, not the
+        // queue's own idle: counted as a wait behind the other queue's work
+        // for the card's time, as the compute queue's waits are.
+        crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_OTHER);
+    }
+
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {

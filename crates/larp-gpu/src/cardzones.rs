@@ -562,12 +562,24 @@ impl OwnerLanded {
     /// Before `list` is closed and sent to the graphics queue, behind
     /// everything recorded into it: [`close`] for it, and how it is sent.
     pub(crate) fn close(&mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
+        self.close_on_queue(host, list, crate::queues::GRAPHICS);
+    }
+
+    /// [`Self::close`] for a list its owner sends to host queue `queue`:
+    /// frame generation's on its own compute queue ([`crate::queues::COMPUTE`]).
+    /// The list's marks land on that queue's row ([`Self::landed_on_queue`]).
+    pub(crate) fn close_on_queue(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        queue: usize,
+    ) {
         if !times() {
             return;
         }
         close_on(list, &self.zones);
         if self.zones.marks().closed != 0 {
-            self.sent = Sending::now(host, crate::queues::GRAPHICS);
+            self.sent = Sending::now(host, queue);
         }
     }
 
@@ -582,10 +594,19 @@ impl OwnerLanded {
     /// signalled behind it: [`landed`] for it, once for each run. Lists of
     /// one owner land in the order they ran.
     pub(crate) fn landed(&mut self) {
+        self.landed_on_queue(crate::queues::GRAPHICS);
+    }
+
+    /// [`Self::landed`] for a list that ran on host queue `queue`: its marks
+    /// are added to that queue's sums, and the time between its lists is
+    /// measured there (frame generation's async compute queue is
+    /// [`crate::queues::COMPUTE`]'s row; the graphics queue's own gaps are
+    /// untouched by it, every sum and span being per queue).
+    pub(crate) fn landed_on_queue(&mut self, queue: usize) {
         if !times() {
             return;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        landed_on(queue, &self.zones, self.sent);
         self.zones.reset();
     }
 }
