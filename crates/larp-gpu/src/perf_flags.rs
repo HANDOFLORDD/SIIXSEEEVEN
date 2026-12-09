@@ -57,6 +57,12 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_staging_large_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_STAGING_LARGE_POOL", "staging large-upload pool & warm arena floor")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

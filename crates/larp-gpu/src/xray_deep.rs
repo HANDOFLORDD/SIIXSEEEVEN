@@ -852,6 +852,14 @@ mod imp {
     static RING_OWN_ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
     static RING_OWN_ALLOC_US: AtomicU64 = AtomicU64::new(0);
 
+    // Cycle 16A: the bounded large-upload pool (best-fit reuse + cap) and the warm arena floor.
+    static RING_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+    static RING_POOL_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+    static RING_POOL_RELEASES: AtomicU64 = AtomicU64::new(0);
+    static RING_POOL_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+    static RING_POOL_LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
+    static RING_POOL_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+
     pub(super) fn sample_mip_pending(bytes: u64) {
         fetch_max_relaxed(&MIP_PENDING_PEAK, bytes);
         MIP_PENDING_SUM.fetch_add(bytes, Ordering::Relaxed);
@@ -881,6 +889,21 @@ mod imp {
             RING_ARENA_ALLOC_US.fetch_add(us, Ordering::Relaxed);
             fetch_max_relaxed(&RING_ARENA_ALLOC_MAX_US, us);
         }
+    }
+
+    pub(super) fn record_staging_pool_hit(bytes: u64) {
+        RING_POOL_HITS.fetch_add(1, Ordering::Relaxed);
+        RING_POOL_HIT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_staging_pool_live(bytes: u64, count: u64) {
+        RING_POOL_LIVE_BYTES.store(bytes, Ordering::Relaxed);
+        RING_POOL_LIVE_COUNT.store(count, Ordering::Relaxed);
+        fetch_max_relaxed(&RING_POOL_PEAK_BYTES, bytes);
+    }
+
+    pub(super) fn record_staging_pool_release(count: u64) {
+        RING_POOL_RELEASES.fetch_add(count, Ordering::Relaxed);
     }
 
     // ---- Blind Spot #1: Host::submit() 17-Stage CPU Breakdown ----
@@ -1229,11 +1252,19 @@ mod imp {
         let r_oa = RING_OWN_ALLOCS.swap(0, Ordering::Relaxed) as f64 / f;
         let r_om = RING_OWN_ALLOC_BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0 * f);
         let r_ou = RING_OWN_ALLOC_US.swap(0, Ordering::Relaxed) as f64 / f;
+        let r_ph = RING_POOL_HITS.swap(0, Ordering::Relaxed) as f64 / f;
+        let r_phm = RING_POOL_HIT_BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let r_pl = RING_POOL_LIVE_COUNT.load(Ordering::Relaxed);
+        let r_plm = RING_POOL_LIVE_BYTES.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let r_ppm = RING_POOL_PEAK_BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let r_pr = RING_POOL_RELEASES.swap(0, Ordering::Relaxed) as f64 / f;
         tracing::info!(
             "[XRAY_V3] staging_mips frames={f:.0} mip_cap_mb={mip_cap_mb:.0} mip_peak_mb={mip_peak:.2} \
              mip_avg_mb={mip_avg:.2} valve_triggers={vt} valve_changes={vc} valve_mb={vm:.2} | \
              ring_cut_mb={r_cut:.2} arena_wraps={r_wraps:.2} arena_allocs={r_aa:.3} arena_alloc_us={r_au:.1} \
-             arena_alloc_max_us={r_am} own_allocs={r_oa:.3} own_alloc_mb={r_om:.2} own_alloc_us={r_ou:.1}"
+             arena_alloc_max_us={r_am} own_allocs={r_oa:.3} own_alloc_mb={r_om:.2} own_alloc_us={r_ou:.1} | \
+             pool_hits={r_ph:.2} pool_hit_mb={r_phm:.2} pool_live={r_pl} pool_live_mb={r_plm:.2} \
+             pool_peak_mb={r_ppm:.2} pool_releases={r_pr:.2}"
         );
 
         // 6. Blind Spot #1: Host::submit() 17-stage CPU breakdown
@@ -1534,6 +1565,39 @@ pub(crate) fn record_staging_alloc(
             return;
         }
         imp::record_staging_alloc(own, bytes, us);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_staging_pool_hit(#[allow(unused_variables)] bytes: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !enabled() {
+            return;
+        }
+        imp::record_staging_pool_hit(bytes);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn set_staging_pool_live(#[allow(unused_variables)] bytes: u64, #[allow(unused_variables)] count: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !enabled() {
+            return;
+        }
+        imp::set_staging_pool_live(bytes, count);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_staging_pool_release(#[allow(unused_variables)] count: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !enabled() {
+            return;
+        }
+        imp::record_staging_pool_release(count);
     }
 }
 
