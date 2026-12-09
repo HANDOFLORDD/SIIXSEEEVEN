@@ -2660,6 +2660,21 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
     nvidia && stage != HwStage::Cs
 }
 
+/// Whether a buffer's `getDimensions` size query needs a heap handle of its own
+/// (`LARP_OPT_NVIDIA_UNIFORM_HANDLES`): the AMD `amdxc64` workaround does, every
+/// host it does not apply to reuses the view's cached uniform handle instead
+/// ([`Lower::size_view_handle`]).
+fn size_query_needs_own_handle() -> bool {
+    !(host_nvidia() && super::opt_nvidia_uniform_handles())
+}
+
+/// Whether a scalar memory load's view heap handle may be uniform
+/// (`LARP_OPT_NVIDIA_UNIFORM_HANDLES`): on NVIDIA, when the block is one every
+/// lane runs so the load's address is wave-uniform ([`Lower::in_whole_block`]).
+fn smem_handle_is_uniform(whole_block: bool) -> bool {
+    host_nvidia() && super::opt_nvidia_uniform_handles() && whole_block
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -4817,13 +4832,21 @@ impl<'a> Lower<'a> {
 
     const MEMORY_PAGE_BYTES: u32 = 1 << 16;
 
+    /// [`Self::memory_with`] with a per-lane handle (a lane's own address may
+    /// pick another page's view on any lane).
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        self.memory_with(lo, hi, guard, true)
+    }
+
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
     /// it and the byte in that view. A page without a copy reads zeros
     /// (and drops writes) through the null view at the first slot, and its
     /// number is left for the host, for lanes that run (`guard`). Ends in a
-    /// block of its own (`self.cur`), after the note.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+    /// block of its own (`self.cur`), after the note. `nonuniform`: whether
+    /// lanes may pick different pages (`LARP_OPT_NVIDIA_UNIFORM_HANDLES`
+    /// makes a full-wave scalar load's handle uniform).
+    fn memory_with(&mut self, lo: V, hi: V, guard: Option<V>, nonuniform: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -4886,7 +4909,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        let h = self.s.heap_handle(c, slot, false, nonuniform, (11 | 0x1000, 0));
         let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4901,10 +4924,11 @@ impl<'a> Lower<'a> {
         lo: V,
         hi: V,
         guard: Option<V>,
+        nonuniform: bool,
         count: u8,
         mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
     ) -> Vec<V> {
-        let (handle, byte) = self.memory(lo, hi, guard);
+        let (handle, byte) = self.memory_with(lo, hi, guard, nonuniform);
         if count == 1 {
             return access(self, handle, byte, 0..count);
         }
@@ -4930,7 +4954,7 @@ impl<'a> Lower<'a> {
         let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
         let page_start = self.s.m.i32(!(Self::MEMORY_PAGE_BYTES - 1));
         let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, page_start);
-        let (next_handle, next_byte) = self.memory(next_lo, next_hi, guard);
+        let (next_handle, next_byte) = self.memory_with(next_lo, next_hi, guard, nonuniform);
 
         for first in (1..count).rev() {
             let next_case = if first > 1 {
@@ -4967,10 +4991,10 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    fn memory_load(&mut self, lo: V, hi: V, guard: Option<V>, count: u8) -> Vec<V> {
+    fn memory_load(&mut self, lo: V, hi: V, guard: Option<V>, nonuniform: bool, count: u8) -> Vec<V> {
         let iu = self.s.m.undef(self.s.t.i32);
         let align = self.s.m.i32(4);
-        self.memory_group(lo, hi, guard, count, |l, handle, byte, words| {
+        self.memory_group(lo, hi, guard, nonuniform, count, |l, handle, byte, words| {
             let count = words.end - words.start;
             let mask = l.s.m.i8((1u8 << count) - 1);
             let c = l.cur;
@@ -5036,7 +5060,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let words = self.memory_load(lo, hi, guard, n);
+            let words = self.memory_load(lo, hi, guard, true, n);
             for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
@@ -5047,7 +5071,7 @@ impl<'a> Lower<'a> {
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
             let at = self.begin_guarded(guard);
-            self.memory_group(lo, hi, None, n, |l, handle, byte, words| {
+            self.memory_group(lo, hi, None, true, n, |l, handle, byte, words| {
                 let mask = l.s.m.i8((1u8 << (words.end - words.start)) - 1);
                 let mut args = vec![handle, byte, iu];
                 args.extend(&vals[usize::from(words.start)..usize::from(words.end)]);
@@ -5205,10 +5229,16 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
+        // A scalar load has one address for the whole wave. On NVIDIA, in a block
+        // every lane runs (a proven full wave), that address is uniform, so the
+        // view heap handle is too and the host need not serialize it; anywhere
+        // lanes may be missing it stays non-uniform. Elsewhere (AMD's `amdxc64`
+        // and stores in a divergent block) the handle is non-uniform as before.
+        let nonuniform = !smem_handle_is_uniform(self.in_whole_block());
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let words = self.memory_load(lo, hi, None, n);
+            let words = self.memory_load(lo, hi, None, nonuniform, n);
             for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
@@ -7073,14 +7103,16 @@ impl<'a> Lower<'a> {
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
-        // never reached: they come down to the lane count when the outputs
-        // do not fit.
+        // never reached: `LARP_OPT_MS_CLAMP_LANES` brings them down to the lane
+        // count always, which cuts the export reservations and the second
+        // `emitIndices` cull pass on every such mesh program; the 32 KiB check
+        // still clamps them when the switch is off.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
-        if !fits(mesh) {
+        if super::opt_ms_clamp_lanes() || !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are
@@ -9962,6 +9994,13 @@ impl<'a> Lower<'a> {
         if !buffer || self.x.res.waterfall.loads.contains(&site) {
             return self.handle(site, src, false, props);
         }
+        // NVIDIA has no `amdxc64` to work around: the size query reuses the
+        // view's cached uniform handle, so no second `createHandleFromHeap`
+        // with `nonUniformIndex` is made for it. (AMD/Intel and
+        // `LARP_OPT_NVIDIA_UNIFORM_HANDLES=0` keep the workaround.)
+        if !size_query_needs_own_handle() {
+            return self.handle(site, src, false, props);
+        }
         let index = self.heap_index(site, first, false)?;
         let index = self.listed(src, index, false, props);
         Ok(self.s.heap_handle(self.cur, index, false, true, props))
@@ -10094,6 +10133,15 @@ impl<'a> Lower<'a> {
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn whole_blocks(&self) -> Option<&[bool]> {
         self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
+    }
+
+    /// Whether the block being emitted is one every lane of the wave runs
+    /// (proven by [`Self::whole_blocks`]): a value uniform there is uniform for
+    /// the host wave, so its view heap handle may be uniform too
+    /// (`LARP_OPT_NVIDIA_UNIFORM_HANDLES`, `LeftSet::memory_smem`).
+    fn in_whole_block(&self) -> bool {
+        self.whole_blocks()
+            .is_some_and(|blocks| blocks.get(self.cur_ir).copied().unwrap_or(false))
     }
 
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
@@ -17584,6 +17632,158 @@ mod fast_shader_tests {
             assert!(
                 !src.contains(forbidden),
                 "intersect.rs must stay strict: it mentions `{forbidden}`"
+            );
+        }
+    }
+}
+
+/// Cycle 19.2's two zero-risk NVIDIA shader wins: the uniform-handle reuse
+/// (`LARP_OPT_NVIDIA_UNIFORM_HANDLES`) and the unconditional mesh output clamp
+/// (`LARP_OPT_MS_CLAMP_LANES`). Both keep their default-on behavior and their
+/// off switch exact, and only mesh keys take the second (see
+/// `emit::by_hash::tests::ms_clamp_lanes_is_in_mesh_keys_only`).
+#[cfg(test)]
+mod nvidia_shader_wins_tests {
+    use crate::{io, ir, resource, structure};
+    use super::*;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// The host and the switch as they were, put back when dropped.
+    struct Restore {
+        host: bool,
+        uniform: Option<bool>,
+        mesh: Option<bool>,
+    }
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_host_nvidia(self.host);
+            crate::emit::TEST_NVIDIA_UNIFORM_HANDLES.set(self.uniform);
+            crate::emit::TEST_MS_CLAMP_LANES.set(self.mesh);
+        }
+    }
+
+    fn restore() -> Restore {
+        Restore {
+            host: host_nvidia(),
+            uniform: crate::emit::TEST_NVIDIA_UNIFORM_HANDLES.get(),
+            mesh: crate::emit::TEST_MS_CLAMP_LANES.get(),
+        }
+    }
+
+    /// A mesh program in a group of `threads` lanes declaring the maxima given:
+    /// lowered as `emit` does, so the prologue's clamp is what the test reads.
+    fn lower_mesh_shader(threads: u32, max_vertices: u32, max_primitives: u32) -> crate::emit::shader::Shader {
+        let words = [S_ENDPGM];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices,
+                max_primitives,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let parts = super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let fixed = super::Fixed::new(&parts);
+        let bad = std::collections::HashMap::new();
+        let (ask, together, wavewise) = (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+        let mut l = super::Lower::new(&parts, &fixed, &bad, &ask, &together, &wavewise);
+        assert!(l.lower_ir().is_ok(), "lower_ir failed");
+        l.s
+    }
+
+    /// The prologue's `emitIndices` passes: one per `threads` primitives of the
+    /// declared count (the clamp is what brings the count down to one).
+    fn prologue_passes(shader: &crate::emit::shader::Shader) -> u32 {
+        let mesh = shader.mesh.expect("a mesh program");
+        let threads = shader.threads.expect("mesh threads")[0];
+        mesh.max_primitives.div_ceil(threads)
+    }
+
+    #[test]
+    fn mesh_outputs_come_down_to_the_lanes_when_the_switch_is_on() {
+        let _restore = restore();
+        let on = {
+            crate::emit::TEST_MS_CLAMP_LANES.set(Some(true));
+            lower_mesh_shader(64, 256, 256)
+        };
+        let off = {
+            crate::emit::TEST_MS_CLAMP_LANES.set(Some(false));
+            lower_mesh_shader(64, 256, 256)
+        };
+        let maxima = |s: &crate::emit::shader::Shader| {
+            let m = s.mesh.expect("a mesh program");
+            (m.max_vertices, m.max_primitives)
+        };
+        assert_eq!(maxima(&on), (64, 64), "the declared 256/256 come down to the 64 lanes");
+        assert_eq!(prologue_passes(&on), 1, "one prologue emitIndices pass at 64/64");
+        assert_eq!(maxima(&off), (256, 256), "off keeps the declared maxima (0 outputs fit)");
+        assert_eq!(prologue_passes(&off), 4, "four prologue emitIndices passes at 256/256");
+    }
+
+    #[test]
+    fn a_size_query_takes_its_own_handle_on_every_host_but_nvidia() {
+        let _restore = restore();
+        for (nvidia, switch, own) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            set_host_nvidia(nvidia);
+            crate::emit::TEST_NVIDIA_UNIFORM_HANDLES.set(Some(switch));
+            assert_eq!(
+                size_query_needs_own_handle(),
+                own,
+                "nvidia {nvidia}, LARP_OPT_NVIDIA_UNIFORM_HANDLES {switch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scalar_memory_handle_is_uniform_only_on_nvidia_in_a_whole_block() {
+        let _restore = restore();
+        for (nvidia, switch, whole, uniform) in [
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (false, false, false, false),
+        ] {
+            set_host_nvidia(nvidia);
+            crate::emit::TEST_NVIDIA_UNIFORM_HANDLES.set(Some(switch));
+            assert_eq!(
+                smem_handle_is_uniform(whole),
+                uniform,
+                "nvidia {nvidia}, switch {switch}, whole block {whole}"
             );
         }
     }

@@ -83,6 +83,10 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // The NVIDIA uniform-handle win (`LARP_OPT_NVIDIA_UNIFORM_HANDLES`): on by
+        // default, and off translates every stage's size query and scalar memory
+        // load another way, so a run with it off must not be served these.
+        hash.update(&[u8::from(larp_shader::emit::opt_nvidia_uniform_handles())]);
         // The Ampere fast-shader pass (`LARP_FAST_SHADER`), bitmask for bitmask: a
         // run with it on must never be served the strict translations of a run with
         // it off (or of another bitmask).

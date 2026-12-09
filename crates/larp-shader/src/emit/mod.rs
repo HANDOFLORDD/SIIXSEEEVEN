@@ -204,6 +204,41 @@ thread_local! {
     pub(crate) static TEST_ELIDE_SELECTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_SPLIT_I64_CMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_GUESS_WIDEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_NVIDIA_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_MS_CLAMP_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_OPT_NVIDIA_UNIFORM_HANDLES` (default on): on an NVIDIA host, a
+/// buffer's `getDimensions` size query reuses the view's cached uniform heap
+/// handle instead of forcing a non-uniform one. The forced non-uniform handle
+/// is the `amdxc64` (RX 9060/9070 XT) crash workaround in
+/// [`lower::Lower::size_view_handle`]; NVIDIA needs none, and
+/// `createHandleFromHeap` with `nonUniformIndex` serializes the query.
+/// `0`, `off`, `false` or `no` keeps the workaround on every host for an A/B.
+pub fn opt_nvidia_uniform_handles() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_NVIDIA_UNIFORM_HANDLES.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_out(std::env::var("LARP_OPT_NVIDIA_UNIFORM_HANDLES").ok().as_deref()))
+}
+
+/// `LARP_OPT_MS_CLAMP_LANES` (default on): a mesh program always declares its
+/// output counts at the lane count (`min(declared, threads)`) instead of only
+/// when the outputs would pass D3D12's 32 KiB cap
+/// ([`lower::Lower::mesh_prologue`]). No lane writes past its own index, so
+/// the maxima past the lanes are never reached: this cuts the export buffer
+/// reservation and the second `emitIndices` cull pass on every mesh shader
+/// declaring `max_vertices`/`max_primitives > threads`. Only mesh programs'
+/// keys take it (the scoped digest), so `0` rebuilds Mesh shaders alone.
+pub fn opt_ms_clamp_lanes() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_MS_CLAMP_LANES.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_out(std::env::var("LARP_OPT_MS_CLAMP_LANES").ok().as_deref()))
 }
 
 /// The structural shader optimizer (`LARP_SHADER_OPT_V2`): off unless the

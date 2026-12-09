@@ -3848,7 +3848,7 @@ impl Module {
         for blk in &self.blocks {
             for &p in &blk.phis {
                 if let Op::Phi(inc) = &self.insts[p as usize].op {
-                    for &(v, _) in inc {
+                    for v in inc.iter().map(|&(v, _)| v) {
                         if let V::Inst(src) = v
                             && is_cand[src as usize]
                         {
@@ -4211,6 +4211,48 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    /// A module with a `main` body, a buffer read and a buffer store function: the
+    /// harness of #3883's phi/select tests.
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) reads: V,
+        pub(super) writes: V,
+    }
+
+    pub(super) fn kit() -> Kit {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        Kit {
+            m,
+            b,
+            reads,
+            writes,
+        }
+    }
+
+    /// The store calls of block `b`, their arguments.
+    #[allow(dead_code)]
+    pub(super) fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(g, args) if m.funcs[*g as usize].name.contains("Store") => Some(args.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
@@ -5594,6 +5636,7 @@ mod fast_shader_tests {
 #[cfg(test)]
 mod opt_v2_tests {
     use super::*;
+    use super::tests::kit;
     use crate::emit::shader::Shader;
     #[cfg(windows)]
     use crate::emit::validator::Validator;
@@ -6864,7 +6907,7 @@ mod opt_v2_tests {
             let Op::Phi(inc) = &k.m.insts[id as usize].op else {
                 panic!()
             };
-            for &(v, _) in inc {
+            for v in inc.iter().map(|&(v, _)| v) {
                 assert_eq!(
                     k.m.type_of(v),
                     phi_ty,
@@ -6994,7 +7037,7 @@ mod opt_v2_tests {
                 let Op::Phi(inc) = &k.m.insts[id as usize].op else {
                     panic!()
                 };
-                for &(v, _) in inc {
+                for v in inc.iter().map(|&(v, _)| v) {
                     assert_eq!(k.m.type_of(v), f32t);
                 }
             }
@@ -7120,7 +7163,7 @@ mod opt_v2_tests {
         let consts_before = k2.m.consts.len();
         let mut changed = false;
         let V::Inst(bc_id) = bc_sel else { unreachable!() };
-        assert_eq!(k2.m.simplify(bc_id, &mut changed), None);
+        assert_eq!(k2.m.simplify(bc_id, &[], &mut changed), None);
         assert!(!changed, "sNaN second arm must not fold");
         assert_eq!(
             k2.m.consts.len(),

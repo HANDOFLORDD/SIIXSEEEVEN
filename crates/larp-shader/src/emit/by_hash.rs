@@ -692,6 +692,14 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    // (#19.2) `LARP_OPT_MS_CLAMP_LANES` translates mesh programs only: its own
+    // tag keeps a run with it off from being served the default run's Mesh
+    // translations, and leaves every VS/PS/CS/GS key exactly as it was.
+    if program.is_some_and(|p| p.stage == crate::native::HwStage::Ms) {
+        push_tag!(18);
+        f.bool(crate::emit::opt_ms_clamp_lanes());
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1055,6 +1063,36 @@ mod tests {
         let w64_base = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &d_ob0);
         let w64_flip = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &flip(d_ob0));
         assert_eq!(w64_flip, w64_base);
+    }
+
+    /// `LARP_OPT_MS_CLAMP_LANES` translates mesh programs alone: flipping it
+    /// changes an `Ms` program's key and leaves every `Cs`/`Ps`/`Vs` key as it
+    /// was, so an A/B rebuilds Mesh shaders only.
+    #[test]
+    fn ms_clamp_lanes_is_in_mesh_keys_only() {
+        use crate::emit::TEST_MS_CLAMP_LANES;
+
+        let mut ms = cs_program(false, [64, 1, 1]);
+        ms.stage = crate::native::HwStage::Ms;
+        ms.io = crate::native::StageIo::None;
+        let cs = cs_program(false, [64, 1, 1]);
+        let mut ps = cs_program(false, [64, 1, 1]);
+        ps.stage = crate::native::HwStage::Ps;
+        ps.io = crate::native::StageIo::None;
+        let mut vs = cs_program(false, [64, 1, 1]);
+        vs.stage = crate::native::HwStage::Vs;
+        vs.io = crate::native::StageIo::None;
+
+        let key = |program: &crate::native::NativeProgram, on: bool| {
+            let was = TEST_MS_CLAMP_LANES.replace(Some(on));
+            let digest = rules_digest(0xDEAD_BEEF_CAFE_0020, Some(program), Rules::default(), false, None);
+            TEST_MS_CLAMP_LANES.set(was);
+            digest
+        };
+        assert_ne!(key(&ms, true), key(&ms, false), "a mesh program's key takes the switch");
+        for program in [&cs, &ps, &vs] {
+            assert_eq!(key(program, true), key(program, false), "only mesh keys take it");
+        }
     }
 
     #[test]
