@@ -2200,7 +2200,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap(), crate::heaps::tight());
+        self.limit = kept_limit_with_rt(f.target(), kept_cap(), crate::heaps::tight(), crate::rt::active());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2243,6 +2243,12 @@ impl Store {
 /// share gives an 8 GB card.
 const TIGHT_KEPT: u64 = 32 << 20;
 
+/// The most kept levels on a small card with ray tracing's structures in the
+/// card's memory: 64 MiB, the bottom of the share a target/80 gives, so the
+/// idle evicted textures never crowd the structures or push
+/// [`crate::cardmem::may_place`] past its cliff.
+const RT_KEPT: u64 = 64 << 20;
+
 /// An explicit launch limit takes precedence over the target-based ceiling.
 ///
 /// Below 8 GiB of target (8 GB cards, whose budget leaves a target of 6.0-7.5 GiB) the kept
@@ -2264,6 +2270,20 @@ fn kept_limit(target: u64, cap: Option<u64>, tight: bool) -> u64 {
     if tight { limit.min(TIGHT_KEPT) } else { limit }
 }
 
+/// [`kept_limit`] with ray tracing's structures in the card's memory: on a
+/// target of 8 GiB or less they share the last gigabyte with the kept
+/// textures of the layer's, so what is kept of the evicted ones is capped at
+/// [`RT_KEPT`]. An explicit `LARP_KEPT_MIPS_MB` and `LARP_VRAM_TIGHT` still
+/// decide as they did.
+fn kept_limit_with_rt(target: u64, cap: Option<u64>, tight: bool, rt_active: bool) -> u64 {
+    let limit = kept_limit(target, cap, tight);
+    if cap.is_none() && !tight && rt_active && target <= 8 << 30 {
+        limit.min(RT_KEPT)
+    } else {
+        limit
+    }
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2283,7 +2303,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, kept_limit_with_rt, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2311,6 +2331,24 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(4096 << 20, None, true), 32 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(16 << 20), true), 16 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0), true), 0);
+    }
+
+    #[test]
+    fn ray_tracing_caps_the_kept_levels_at_64_mib_on_a_small_card() {
+        // (an 8 GB card with ray tracing's structures in the card's memory: 64 MiB, the
+        // bottom of the target/80 share, so the idle textures do not crowd them)
+        assert_eq!(kept_limit_with_rt(7680 << 20, None, false, true), 64 << 20);
+        assert_eq!(kept_limit_with_rt(8 << 30, None, false, true), 64 << 20);
+        assert_eq!(kept_limit_with_rt(6549 << 20, None, false, true), 64 << 20);
+        // (no ray tracing: the share as it was, 96 MiB at the top of the small card's range)
+        assert_eq!(kept_limit_with_rt(7680 << 20, None, false, false), 96 << 20);
+        // (a card over 8 GiB keeps its target/32 share with ray tracing too)
+        assert_eq!(kept_limit_with_rt(12 << 30, None, false, true), 384 << 20);
+        // (an explicit limit and LARP_VRAM_TIGHT decide as before)
+        assert_eq!(kept_limit_with_rt(7680 << 20, Some(128 << 20), false, true), 128 << 20);
+        assert_eq!(kept_limit_with_rt(7680 << 20, Some(0), false, true), 0);
+        assert_eq!(kept_limit_with_rt(7680 << 20, None, true, true), 32 << 20);
+        assert_eq!(kept_limit_with_rt(7680 << 20, None, true, false), 32 << 20);
     }
 
     #[test]

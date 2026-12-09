@@ -220,6 +220,12 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the host builds the title's ray-tracing structures (the layer's
+/// ready), whose memory then shares the card's budget with everything else.
+pub(crate) fn active() -> bool {
+    made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -637,6 +643,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {
