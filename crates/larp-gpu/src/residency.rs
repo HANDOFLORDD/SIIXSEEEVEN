@@ -28,6 +28,12 @@
 //! Opt-in: WDDM residency priority tagging adds `+44.3 s` of title load and
 //! double the `>50 ms` hitch budget on RTX 3070, so it is off unless
 //! `LARP_RESIDENCY_PRIORITY` is `1`/`on`/`true`/`yes`.
+//!
+//! The shared alias pool's heap is the one exception, and it is decoupled
+//! from the global switch ([`alias_pool`], `LARP_RESIDENCY_ALIAS_POOL`,
+//! default on): that heap is a single one-time RT/DS allocation of about
+//! 512 MiB whose pageable pages Windows otherwise moves off an 8 GiB card
+//! under pressure, collapsing the title to a few fps until restart (#3789).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,6 +112,41 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Whether `LARP_RESIDENCY_ALIAS_POOL` is on: `0`/`off`/`false`/`no` turns it
+/// off, and anything else (including unset) leaves it on. Decoupled from
+/// [`enabled`] on purpose: the flag is the only tier applied while the global
+/// switch stays off.
+fn alias_pool_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Whether the shared alias pool's heap (`crate::poolheap`, cards with a
+/// budget under 10 GiB) is tagged [`Priority::Critical`], as the committed
+/// render targets and depth buffers it stands for are
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off). Does **not**
+/// need [`enabled`] (`LARP_RESIDENCY_PRIORITY`): that switch tags every other
+/// heap and resource, which measured `+44.3 s` of load on an 8 GiB card.
+///
+/// Left at the default priority, that heap (about 0.5 GiB of every pass's
+/// render targets and depth buffers, aliased) is what Windows moves off the
+/// card under pressure, after which the title can drop to a few fps until
+/// restart (#3789); an 8 GiB card measured a fall from 25.9 to 7.7 fps with
+/// the wait for the card at 98 ms without it, and to 18-20 fps with the wait
+/// at 3-15 ms with it (#4650).
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = alias_pool_flag(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(on, "residency: shared alias pool heap priority (LARP_RESIDENCY_ALIAS_POOL)");
+        on
+    })
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
@@ -148,6 +189,21 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
         set_pageable(device, &pageable, priority);
+    }
+}
+
+/// Sets the WDDM residency priority of the shared alias pool's heap, even
+/// while [`enabled`] (`LARP_RESIDENCY_PRIORITY`) is off.
+///
+/// Called once per alias-pool heap the first time the title's render targets
+/// are laid out (`crate::poolheap`); every other heap stays at its default
+/// priority unless the user asked for [`enabled`].
+pub(crate) fn set_alias_pool_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !alias_pool() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, Priority::Critical);
     }
 }
 
@@ -207,7 +263,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, alias_pool_flag, counts, flag_on, for_texture_flags, set_heap, set_resource};
 
     #[test]
     fn env_flag_defaults_off_and_only_enables_on_affirmative_values() {
@@ -218,6 +274,21 @@ mod tests {
         }
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse ", "2", "enable"] {
             assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave residency priorities off");
+        }
+    }
+
+    #[test]
+    fn the_alias_pool_priority_is_on_unless_turned_off_and_apart_from_the_global_switch() {
+        // The global switch stays off by default...
+        assert!(!flag_on(None), "LARP_RESIDENCY_PRIORITY is off unless asked for");
+        // ...while the alias pool's heap keeps the targets' priority anyway.
+        assert!(alias_pool_flag(None), "the alias pool's heap is tagged unless turned off");
+        assert!(alias_pool_flag(Some(OsStr::new(""))));
+        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "on\r\n", "2", "maybe"] {
+            assert!(alias_pool_flag(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+        }
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "0\r\n", "\tfalse "] {
+            assert!(!alias_pool_flag(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
         }
     }
 

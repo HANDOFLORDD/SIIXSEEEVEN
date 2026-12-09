@@ -410,7 +410,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        // The pool's members are the title's render targets and depth
+        // buffers; with a host copy each they are committed and tagged by
+        // `crate::resource` (`residency::for_texture_flags`), placed here
+        // they take their heap's priority, which is theirs (high) unless
+        // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
+        // This one heap is tagged with the global switch off: tagging every
+        // heap cost an 8 GiB card `+44.3 s` of load (Cycle 6's A/B).
+        crate::residency::set_alias_pool_heap(&host.device, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
