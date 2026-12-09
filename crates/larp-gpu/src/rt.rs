@@ -632,7 +632,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+            .CreateCommittedResource(&heap, crate::heaps::not_zeroed_flag(), &desc, state, None, &mut made)
     };
     match r {
         Ok(()) => made.inspect(|b| {

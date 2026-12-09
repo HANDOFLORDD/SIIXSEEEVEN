@@ -442,7 +442,7 @@ impl Pass {
         let result = unsafe {
             device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                crate::heaps::not_zeroed_flag(),
                 &made_desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,

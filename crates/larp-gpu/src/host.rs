@@ -14919,7 +14919,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                crate::heaps::not_zeroed_flag(),
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
@@ -14987,7 +14987,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    crate::heaps::not_zeroed_flag(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,

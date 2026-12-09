@@ -463,9 +463,38 @@ fn install(pool: &mut Pool, heap: Heap, len: u64) -> (ID3D12Heap, usize, u64) {
     (handle, number, 0)
 }
 
+/// `LARP_OPT_NOT_ZEROED`, on unless set to `0`, `false`, `off` or `no`: the
+/// kernel need not zero a heap or committed resource of the layer's before
+/// its taker writes it, which takes the zero fill's page faults out of
+/// `CreateHeap` (75-225 ms hitches on the title's memory).
+pub(crate) fn not_zeroed_flag() -> D3D12_HEAP_FLAGS {
+    static FLAG: std::sync::OnceLock<D3D12_HEAP_FLAGS> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        // (vkd3d-proton takes the flag as an unknown one and refuses the heap:
+        // the flag is a native Windows runtime's.)
+        let on = not_zeroed_on(std::env::var_os("LARP_OPT_NOT_ZEROED").as_deref()) && !crate::host::on_wine();
+        tracing::info!(on, "buffers: heaps and committed resources may be made without zeroing (LARP_OPT_NOT_ZEROED)");
+        if on { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE }
+    })
+}
+
+/// Whether a switch's value leaves its optimization on: unset, or anything
+/// but `0` / `false` / `off` / `no` (trimmed first).
+fn not_zeroed_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_none_or(|v| {
+        !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no"))
+    })
+}
+
 /// A heap of `kind`, `heap_size` bytes, its first `len` bytes cut to the
 /// caller: made with no lock held ([`take`]).
 fn make_heap(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Option<Heap> {
+    // A piece holds what the buffer before it held (module comment), so the
+    // card and CPU-visible heaps of buffers need no zeroing. Shared memory is
+    // zeroed once more out of caution: it is read by shaders of the title's
+    // before anything wrote it.
+    let flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        | if kind == Kind::Shared { D3D12_HEAP_FLAG_NONE } else { not_zeroed_flag() };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
@@ -480,7 +509,7 @@ fn make_heap(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Opt
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: flags,
     };
     let mut heap: Option<ID3D12Heap> = None;
     let started = crate::xray_deep::enabled().then(std::time::Instant::now);
@@ -745,8 +774,20 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::{COOLDOWN, Kind, STEP, TIGHT_COOLDOWN, cooldown, cooldown_tight, cushion, cushion_tight, fullest, most,
-                parse_vram_tight, release_plan, release_plan_keeping, size};
+                not_zeroed_on, parse_vram_tight, release_plan, release_plan_keeping, size};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn not_zeroed_is_off_only_for_zero_false_off_or_no() {
+        use std::ffi::OsStr;
+        for off in ["0", "false", "FALSE", "off", " no ", "\t0\r\n"] {
+            assert!(!not_zeroed_on(Some(OsStr::new(off))), "{off:?} turns it off");
+        }
+        for on in ["", "1", "on", "yes", "true", "0.5", "noise"] {
+            assert!(not_zeroed_on(Some(OsStr::new(on))), "{on:?} leaves it on");
+        }
+        assert!(not_zeroed_on(None));
+    }
 
     /// [`release_plan`] with the card's cushion and cooldown (the rules every
     /// kind but upload memory keeps).
