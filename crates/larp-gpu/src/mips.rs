@@ -743,6 +743,80 @@ pub(crate) fn backlog_exceeded(pending_bytes: u64, cap_bytes: u64) -> bool {
     cap_bytes > 0 && pending_bytes > cap_bytes
 }
 
+/// Default wall-clock milliseconds a frame's over-backlog mip drains may spend
+/// (`LARP_MIP_VALVE_BUDGET_MS`): ten milliseconds of the frame, shared by all
+/// of its submissions, so a zone crossing cannot spend forty to sixty
+/// milliseconds inside one frame.
+const DEFAULT_VALVE_BUDGET_MS: u64 = 10;
+
+/// The wall-clock milliseconds a frame's over-backlog mip drains may spend,
+/// from `LARP_MIP_VALVE_BUDGET_MS`: [`DEFAULT_VALVE_BUDGET_MS`] unless set,
+/// `0` (or `off`/`false`/`no`) for no soft cap (the old unbounded drain above
+/// `LARP_MIP_MAX_BACKLOG_MB`), the default for a value it cannot read, and
+/// [`MOST_TIME_BUDGET_MS`] for anything past it.
+fn parse_valve_budget_ms(value: Option<&str>) -> u64 {
+    let Some(value) = value else { return DEFAULT_VALVE_BUDGET_MS };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_VALVE_BUDGET_MS;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<u64>() {
+            Ok(ms) => ms.min(MOST_TIME_BUDGET_MS),
+            Err(_) => DEFAULT_VALVE_BUDGET_MS,
+        },
+    }
+}
+
+/// The wall-clock milliseconds a frame's over-backlog mip drains may take, from
+/// `LARP_MIP_VALVE_BUDGET_MS` (default [`DEFAULT_VALVE_BUDGET_MS`], `0`: the
+/// soft cap is off).
+pub(crate) fn valve_budget_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_valve_budget_ms(std::env::var("LARP_MIP_VALVE_BUDGET_MS").ok().as_deref());
+        tracing::info!(
+            ms,
+            "mips: the wall clock a frame's over-backlog mip drains may take (LARP_MIP_VALVE_BUDGET_MS, 0: no soft cap)"
+        );
+        ms
+    })
+}
+
+/// The backlog past which the soft valve stops applying and every change is
+/// drained with no wall-clock bound (Tier 2): twice [`max_backlog_bytes`], so
+/// `256` MiB by default (`0`: no cap at all).
+pub(crate) fn emergency_backlog_bytes(cap_bytes: u64) -> u64 {
+    cap_bytes.saturating_mul(2)
+}
+
+/// Whether a frame that has `pending_bytes` staged may keep draining past its
+/// normal wall clock.
+///
+/// Tier 0 (backlog at or under `cap_bytes`): no, the ordinary `2 ms` budget
+/// governs. Tier 1 (`cap_bytes < pending <= 2 * cap_bytes`): yes while the
+/// soft valve has `valve_remaining_us` left this frame. Tier 2 (past
+/// [`emergency_backlog_bytes`]): always, so staging memory cannot run away.
+/// `valve_budget_ms == 0` disables the soft cap (legacy unbounded drain).
+pub(crate) fn valve_allows_drain(
+    pending_bytes: u64,
+    cap_bytes: u64,
+    valve_remaining_us: u64,
+    valve_budget_ms: u64,
+) -> bool {
+    if !backlog_exceeded(pending_bytes, cap_bytes) {
+        return false;
+    }
+    if valve_budget_ms == 0 {
+        return true;
+    }
+    if pending_bytes > emergency_backlog_bytes(cap_bytes) {
+        return true;
+    }
+    valve_remaining_us > 0
+}
+
 /// Whether a submission drains every change with no wall-clock bound: the
 /// switch is off (`time_budget_ms == 0`), the world is still being entered
 /// ([`WARMUP_PRESENTS`]), or the byte budget was asked for by name.
@@ -3267,10 +3341,10 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        DEFAULT_MAX_BACKLOG_MB, WARMUP_PRESENTS, add_frame_us, backlog_exceeded, drains_everything,
-        first_change, leading_shows, mip_barrier_runs, parse_batch_mip_barriers, parse_budget,
-        parse_max_backlog_bytes, parse_mips_precreate, parse_time_budget_ms, remake_slots,
-        remaining_us, within,
+        DEFAULT_MAX_BACKLOG_MB, DEFAULT_VALVE_BUDGET_MS, WARMUP_PRESENTS, add_frame_us, backlog_exceeded,
+        drains_everything, emergency_backlog_bytes, first_change, leading_shows, mip_barrier_runs,
+        parse_batch_mip_barriers, parse_budget, parse_max_backlog_bytes, parse_mips_precreate, parse_time_budget_ms,
+        parse_valve_budget_ms, remake_slots, remaining_us, valve_allows_drain, within,
     };
 
     /// One change: two ops that copy something, then the show that ends it.
@@ -3410,6 +3484,67 @@ mod budget_tests {
         assert!(!backlog_exceeded(def, def), "at ceiling stays within budget");
         assert!(backlog_exceeded(def + 1, def), "past ceiling triggers drain");
         assert!(!backlog_exceeded(u64::MAX, 0), "0 disables the valve");
+    }
+
+    /// `LARP_MIP_VALVE_BUDGET_MS` defaults to ten milliseconds of a frame,
+    /// `0`/`off` restores the old unbounded drain, and the value is clamped to
+    /// the largest wall clock honoured.
+    #[test]
+    fn the_soft_valve_budget_defaults_to_ten_ms_and_can_be_turned_off() {
+        assert_eq!(parse_valve_budget_ms(None), DEFAULT_VALVE_BUDGET_MS);
+        assert_eq!(parse_valve_budget_ms(Some("")), DEFAULT_VALVE_BUDGET_MS);
+        assert_eq!(parse_valve_budget_ms(Some("   ")), DEFAULT_VALVE_BUDGET_MS);
+        for off in ["0", "off", "OFF", "false", "no", " Off "] {
+            assert_eq!(parse_valve_budget_ms(Some(off)), 0, "{off:?} turns the soft cap off");
+        }
+        assert_eq!(parse_valve_budget_ms(Some("4")), 4);
+        assert_eq!(parse_valve_budget_ms(Some(" 12 ")), 12);
+        for bad in ["lots", "-4", "8.5", "0x10"] {
+            assert_eq!(parse_valve_budget_ms(Some(bad)), DEFAULT_VALVE_BUDGET_MS, "{bad:?} is the default");
+        }
+        assert_eq!(parse_valve_budget_ms(Some("99999")), 1000, "past a second is a second");
+    }
+
+    /// The emergency tier is twice the configured ceiling, and no cap means no
+    /// emergency tier.
+    #[test]
+    fn the_emergency_backlog_is_twice_the_ceiling() {
+        let def = DEFAULT_MAX_BACKLOG_MB << 20;
+        assert_eq!(emergency_backlog_bytes(def), def * 2);
+        assert_eq!(emergency_backlog_bytes(def), 256 << 20);
+        assert_eq!(emergency_backlog_bytes(0), 0, "no cap: no emergency tier");
+        assert_eq!(emergency_backlog_bytes(u64::MAX), u64::MAX, "saturating");
+    }
+
+    /// The three tiers of the soft valve: healthy backlog drains nothing extra,
+    /// a tier-1 backlog drains while the frame's valve has time left, and a
+    /// tier-2 backlog drains even with the valve spent.
+    #[test]
+    fn the_soft_valve_drains_only_over_backlog_and_always_past_the_emergency() {
+        let cap = DEFAULT_MAX_BACKLOG_MB << 20;
+        let emergency = emergency_backlog_bytes(cap);
+        let noise = 1 << 20;
+
+        // Tier 0: at or under the ceiling, the ordinary budget governs.
+        for pending in [0, cap / 2, cap, cap] {
+            assert!(!valve_allows_drain(pending, cap, u64::MAX, DEFAULT_VALVE_BUDGET_MS), "tier 0 {pending}");
+        }
+
+        // Tier 1: over the ceiling but not past the emergency, bounded by the
+        // frame's remaining soft-valve time.
+        assert!(valve_allows_drain(cap + noise, cap, 1, DEFAULT_VALVE_BUDGET_MS));
+        assert!(!valve_allows_drain(cap + noise, cap, 0, DEFAULT_VALVE_BUDGET_MS), "valve spent");
+        assert!(valve_allows_drain(emergency, cap, 5_000, DEFAULT_VALVE_BUDGET_MS));
+
+        // Tier 2: past the emergency, always drains (staging OOM guard).
+        assert!(valve_allows_drain(emergency + noise, cap, 0, DEFAULT_VALVE_BUDGET_MS));
+        assert!(valve_allows_drain(u64::MAX, cap, 0, DEFAULT_VALVE_BUDGET_MS));
+
+        // Legacy mode: the soft cap was switched off, so any over-backlog
+        // queue drains unbounded as before.
+        assert!(valve_allows_drain(cap + noise, cap, 0, 0));
+        assert!(!valve_allows_drain(cap, cap, 0, 0), "still needs a backlog");
+        assert!(!valve_allows_drain(u64::MAX, 0, 0, 0), "0 disables the ceiling");
     }
 
     /// The world's entry is never throttled, and neither is a run that asked

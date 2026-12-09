@@ -8640,16 +8640,31 @@ impl Host {
         // What is left of the frame's wall clock (a present begins a frame,
         // so several submissions of one frame share the one budget).
         let remaining_us = if unbounded { u64::MAX } else { crate::mips::remaining_us(presented, budget_ms) };
+        // The soft valve (`LARP_MIP_VALVE_BUDGET_MS`): a frame draining an
+        // over-backlog queue may spend up to this much of its wall clock on mip
+        // changes, shared by every submission of the frame ([`crate::mips::remaining_us`]
+        // reads the frame's spent microseconds), instead of draining unbounded
+        // above `LARP_MIP_MAX_BACKLOG_MB` for the whole zone crossing. Past
+        // twice the ceiling every change goes unbounded again so staging
+        // memory cannot run away ([`crate::mips::emergency_backlog_bytes`]).
+        let valve_ms = crate::mips::valve_budget_ms();
+        let effective_valve_ms = valve_ms.max(budget_ms);
+        let valve_remaining_us = if unbounded || valve_ms == 0 {
+            u64::MAX
+        } else {
+            crate::mips::remaining_us(presented, effective_valve_ms)
+        };
         let mut valve_changes = 0u64;
         let mut valve_bytes = 0u64;
         let first = if unbounded {
             crate::mips::take_budgeted(crate::mips::budget())
         } else if remaining_us == 0
-            && !crate::mips::backlog_exceeded(entry_pending, backlog_cap)
+            && !crate::mips::valve_allows_drain(entry_pending, backlog_cap, valve_remaining_us, valve_ms)
         {
-            // The frame's wall clock is spent already and staging backlog is
-            // healthy: only the instant binds (a show with no bytes) go this
-            // time; the next frame begins with a whole budget.
+            // The frame's wall clock is spent already and the soft valve allows
+            // no more (healthy backlog, or its own wall clock is spent too):
+            // only the instant binds (a show with no bytes) go this time; the
+            // next frame begins with a whole budget.
             crate::mips::take_shows_only()
         } else {
             // A frame's first change always goes whole, and an over-backlog
@@ -8925,6 +8940,14 @@ impl Host {
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut batch = MipRecorder::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_micros(remaining_us);
+        // The soft valve's own wall clock for this frame (bounded by
+        // `effective_valve_ms`), separate from the ordinary per-frame budget:
+        // past `deadline` an over-backlog queue still drains until this passes.
+        let valve_deadline = if unbounded || valve_ms == 0 {
+            None
+        } else {
+            Some(std::time::Instant::now() + std::time::Duration::from_micros(valve_remaining_us))
+        };
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then).
         let sent = unsafe {
@@ -8932,9 +8955,14 @@ impl Host {
                 batch.record(&list, &first);
                 if !unbounded {
                     loop {
-                        let past_deadline = std::time::Instant::now() >= deadline;
+                        let now = std::time::Instant::now();
+                        let past_deadline = now >= deadline;
                         let pending_now = crate::mips::pending_upload_bytes();
-                        if !past_deadline || crate::mips::backlog_exceeded(pending_now, backlog_cap) {
+                        let valve_rem_now =
+                            valve_deadline.map_or(u64::MAX, |vd| vd.saturating_duration_since(now).as_micros() as u64);
+                        if !past_deadline
+                            || crate::mips::valve_allows_drain(pending_now, backlog_cap, valve_rem_now, valve_ms)
+                        {
                             let Some(ops) = crate::mips::take_one_change() else { break };
                             if past_deadline {
                                 valve_changes += 1;
@@ -8942,9 +8970,10 @@ impl Host {
                             }
                             batch.record(&list, &ops);
                         } else {
-                            // Past the frame's wall clock and backlog is under
-                            // the ceiling: only the instant binds (a show with
-                            // no bytes) still go.
+                            // Past the frame's wall clock and the soft valve
+                            // allows no more (healthy backlog, or its own wall
+                            // clock is spent): only the instant binds (a show
+                            // with no bytes) still go.
                             let shows = crate::mips::take_shows_only();
                             if shows.is_empty() {
                                 break;
