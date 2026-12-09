@@ -10368,10 +10368,24 @@ impl Host {
     /// goes behind every compute flight in the air first
     /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
     /// may still run there. New mappings need no wait: nothing sent before
-    /// them reaches their tiles. Either way the send is marked, so that every
-    /// compute submission from here on goes behind it ([`Host::sends_signal`]).
-    pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+    /// them reaches their tiles. With `wait_copies` (unmappings of the
+    /// pieces' buffers) the queue also goes behind every copy flight in the
+    /// air first ([`Host::behind_copies`]): a copy into their tiles queued
+    /// before the unmapping is finished before they are mapped to NULL and
+    /// their pieces go back to the heaps. Either way the send is marked, so
+    /// that every compute submission from here on goes behind it
+    /// ([`Host::sends_signal`]).
+    pub(crate) fn tiles_send(
+        &self,
+        unmaps: bool,
+        wait_copies: bool,
+        send: impl FnOnce(&ID3D12CommandQueue),
+    ) {
         if unmaps {
+            if wait_copies {
+                crate::xray_deep::record_geometry_unmap_wait();
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);

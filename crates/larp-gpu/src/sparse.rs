@@ -50,10 +50,13 @@
 //! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
 //! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
 //! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
-//! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
+//! piece runs with the piece's chunks mapped. An unmapping of a piece's chunk (or of a buffer
+//! that ended) waits for the copy queue first (`Host::tiles_send`'s `wait_copies`): the copies
+//! queued before it into that buffer run before the unmapping, and before the pieces of it go
+//! back to the heaps behind the submission. The other classes' unmappings need no such wait:
+//! only the graphics queue touches them, which orders them itself. A copy queued for a piece
+//! released since may run with its chunk unmapped, and is dropped there: such a buffer is
+//! reserved only from
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
 //!
@@ -481,6 +484,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    // Whether a chunk of the pieces' buffers is unmapped (module comment: their copies run on
+    // the copy queue, which the unmapping must wait for).
+    let mut geometry_unmap = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -514,6 +520,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_unmap |= unmap_needs_copy_wait(e.class, 1);
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -525,6 +532,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            geometry_unmap |= unmap_needs_copy_wait(e.class, e.chunks.len());
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
@@ -539,10 +547,10 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, geometry_unmap, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(false, false, |queue| update(queue, &mut maps));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -551,6 +559,15 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// Whether unmapping `chunks_unmapped` chunks of a buffer of `class` must wait for the copy queue
+/// first: the pieces' buffers ([`Class::Geometry`]) are written from it (module comment), so
+/// their unmapping (and the pieces going back to the heaps behind the submission) must follow
+/// every copy queued before it. The other classes are only touched by the graphics queue.
+#[inline]
+fn unmap_needs_copy_wait(class: Class, chunks_unmapped: usize) -> bool {
+    class == Class::Geometry && chunks_unmapped > 0
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -651,5 +668,21 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn geometry_unmaps_wait_for_copies_and_others_do_not() {
+        use super::{unmap_needs_copy_wait, Class};
+        // The pieces' buffers are written from the copy queue: every unmapped chunk waits.
+        assert!(unmap_needs_copy_wait(Class::Geometry, 1));
+        assert!(unmap_needs_copy_wait(Class::Geometry, 7));
+        // Nothing unmapped: nothing to wait for.
+        assert!(!unmap_needs_copy_wait(Class::Geometry, 0));
+        // Only the graphics queue touches these.
+        for class in [Class::Positions, Class::Structures] {
+            assert!(!unmap_needs_copy_wait(class, 0));
+            assert!(!unmap_needs_copy_wait(class, 1));
+            assert!(!unmap_needs_copy_wait(class, 9));
+        }
     }
 }

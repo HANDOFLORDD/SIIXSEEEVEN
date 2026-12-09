@@ -545,6 +545,14 @@ mod imp {
     static CMP_ORDER_WAITS: AtomicU64 = AtomicU64::new(0);
     static CMP_ORDER_CPU_US: AtomicU64 = AtomicU64::new(0);
 
+    // Cycle 16: early copy-queue kicks, interval-clipped disjoint copies, and the sparse
+    // geometry-unmap waits that order them behind the copy queue.
+    static COPY_GEOM_UNMAP_WAITS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn record_geometry_unmap_wait() {
+        COPY_GEOM_UNMAP_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn note_copy_payload(local_counts: &[u64; 8]) {
         // `local_counts` is `[count0, bytes0, count1, bytes1, count2, bytes2, count3, bytes3]`.
         for c in 0..4 {
@@ -1526,6 +1534,17 @@ pub(crate) fn record_staging_alloc(
             return;
         }
         imp::record_staging_alloc(own, bytes, us);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_geometry_unmap_wait() {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !enabled() {
+            return;
+        }
+        imp::record_geometry_unmap_wait();
     }
 }
 
