@@ -348,7 +348,12 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer v1, defaulted on
+/// pre-Ada NVIDIA GPUs (Turing and Ampere lack FP8 tensor cores; measured
+/// 2.21x faster than preset M on the RTX 3070).
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2, defaulted on Ada
+/// and later NVIDIA GPUs.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -890,21 +895,32 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+/// The preset a host gets when `LARP_DLSS_PRESET` says nothing it knows:
+/// K on NVIDIA GPUs from before Ada, M on Ada and later (and elsewhere,
+/// where NGX runs no other way).
+const fn default_preset(pre_ada_nvidia: bool) -> u32 {
+    if pre_ada_nvidia { PRESET_K } else { PRESET_M }
+}
+
+/// `LARP_DLSS_PRESET`'s value as a preset: the number, or a letter `A` to
+/// `O`; None for anything else.
+fn parse_preset(value: &str) -> Option<u32> {
+    let v = value.trim();
+    match v.parse::<u32>() {
+        Ok(n) => Some(n),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+            _ => None,
+        },
     }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else
+/// [`default_preset`] of the host.
+fn resolve_preset(value: Option<&str>, pre_ada_nvidia: bool) -> u32 {
+    value
+        .and_then(parse_preset)
+        .unwrap_or(default_preset(pre_ada_nvidia))
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1014,7 +1030,16 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let env_preset = std::env::var("LARP_DLSS_PRESET").ok();
+    let pre_ada_nvidia = host.is_pre_ada_nvidia();
+    let preset = resolve_preset(env_preset.as_deref(), pre_ada_nvidia);
+    let origin = if env_preset.as_deref().and_then(parse_preset).is_some() {
+        ""
+    } else if pre_ada_nvidia {
+        " (default for pre-Ada NVIDIA)"
+    } else {
+        " (default for Ada and later NVIDIA)"
+    };
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1028,7 +1053,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{origin}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -1788,10 +1813,35 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{
+        History, PRESET_K, PRESET_M, default_preset, parse_negate_jitter, resolve_preset,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn the_default_preset_is_k_before_ada_and_m_from_ada() {
+        assert_eq!(default_preset(true), PRESET_K);
+        assert_eq!(default_preset(false), PRESET_M);
+        assert_eq!(PRESET_K, 11);
+        assert_eq!(PRESET_M, 13);
+    }
+
+    #[test]
+    fn a_given_preset_wins_over_the_host_default() {
+        assert_eq!(resolve_preset(None, true), PRESET_K);
+        assert_eq!(resolve_preset(None, false), PRESET_M);
+        assert_eq!(resolve_preset(Some("E"), true), 5);
+        assert_eq!(resolve_preset(Some(" e "), false), 5);
+        assert_eq!(resolve_preset(Some("M"), true), PRESET_M);
+        assert_eq!(resolve_preset(Some("k"), false), PRESET_K);
+        assert_eq!(resolve_preset(Some("11"), false), PRESET_K);
+        assert_eq!(resolve_preset(Some("13"), true), 13);
+        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_K);
+        assert_eq!(resolve_preset(Some(""), false), PRESET_M);
+        assert_eq!(resolve_preset(Some("P"), false), PRESET_M);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

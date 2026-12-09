@@ -5134,6 +5134,55 @@ mod nvidia_blackwell_tests {
     }
 }
 
+#[cfg(test)]
+mod pre_ada_nvidia_tests {
+    use super::is_pre_ada_nvidia_adapter;
+
+    #[test]
+    fn pre_ada_is_turing_and_ampere_by_device_id() {
+        // RTX 2080 Ti (TU102), RTX 3090 (GA102), RTX 3070 (GA104), GTX 1650
+        // (TU117), RTX 3060 (GA106).
+        for id in [0x1e04, 0x2204, 0x2484, 0x1f82, 0x2504] {
+            assert!(is_pre_ada_nvidia_adapter(0x10de, id, ""), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn ada_blackwell_and_other_vendors_are_not_pre_ada() {
+        // RTX 4090 (AD102), RTX 4080 (AD103), RTX 4060 (AD107), RTX 5090
+        // (GB202), RTX 5070 (GB203), RX 7900 XTX (Navi 31), Intel.
+        for id in [0x2684, 0x2704, 0x2882, 0x2b85, 0x2b87] {
+            assert!(!is_pre_ada_nvidia_adapter(0x10de, id, ""), "{id:#06x}");
+        }
+        assert!(!is_pre_ada_nvidia_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
+        assert!(!is_pre_ada_nvidia_adapter(0x8086, 0x56a0, "Intel Arc A770"));
+    }
+
+    #[test]
+    fn a_host_without_a_device_id_falls_back_to_the_description() {
+        for turing_or_ampere in [
+            "NVIDIA GeForce RTX 2080 Ti",
+            "NVIDIA GeForce RTX 3070",
+            "NVIDIA GeForce RTX 3050 Laptop GPU",
+            "NVIDIA TITAN RTX",
+            "NVIDIA Quadro RTX 5000",
+        ] {
+            assert!(is_pre_ada_nvidia_adapter(0x10de, 0, turing_or_ampere), "{turing_or_ampere}");
+        }
+        for ada_or_blackwell in [
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "NVIDIA GeForce RTX 5090",
+            "NVIDIA GeForce RTX 5060 Laptop GPU",
+            "NVIDIA RTX 5000 Ada Generation",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "",
+        ] {
+            assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, ada_or_blackwell), "{ada_or_blackwell}");
+        }
+    }
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -18204,6 +18253,30 @@ impl Host {
         })
     }
 
+    /// Whether the active adapter is an NVIDIA GPU that predates Ada: Turing
+    /// or Ampere, whose tensor cores have no FP8. DLSS defaults those to its
+    /// Transformer preset K (`crate::dlss`), which measured 2.21x faster than
+    /// preset M on the RTX 3070.
+    pub(crate) fn is_pre_ada_nvidia(&self) -> bool {
+        static PRE_ADA: OnceLock<bool> = OnceLock::new();
+        *PRE_ADA.get_or_init(|| {
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                return false;
+            };
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            is_pre_ada_nvidia_adapter(desc.VendorId, desc.DeviceId, &name)
+        })
+    }
+
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
@@ -19200,6 +19273,43 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
         return false;
     }
     upper.contains("RTX 50")
+}
+
+/// Whether an adapter is an NVIDIA GPU from before Ada (Turing or Ampere),
+/// by its PCI device ID (the reliable answer) or, when the host gives none,
+/// by its description. Ada's IDs are `0x26xx` to `0x28xx` and Blackwell's
+/// `0x2bxx` to `0x2fxx`, so neither falls in the ranges below.
+pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
+    if vendor_id != 0x10de {
+        return false;
+    }
+    if device_id != 0 {
+        // Turing TU102/TU104/TU106/TU116/TU117 (0x1e00-0x1fff, 0x2180-0x21ff),
+        // Ampere GA100/GA102/GA103/GA104/GA106/GA107 (0x2000-0x20ff,
+        // 0x2200-0x25ff).
+        return matches!(
+            device_id,
+            0x1e00..=0x1fff | 0x2000..=0x20ff | 0x2180..=0x21ff | 0x2200..=0x22ff | 0x2400..=0x25ff
+        );
+    }
+    let upper = description.to_ascii_uppercase();
+    // "NVIDIA RTX 5000 Ada Generation" reads like "RTX 50", so Ada and
+    // Blackwell are told first.
+    if upper.contains("BLACKWELL")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ADA")
+    {
+        return false;
+    }
+    // Turing's Quadro and Titan cards read like "RTX 50" too ("Quadro RTX 5000").
+    if upper.contains("QUADRO RTX") || upper.contains("TITAN RTX") {
+        return true;
+    }
+    if upper.contains("RTX 40") || upper.contains("RTX 50") {
+        return false;
+    }
+    upper.contains("RTX 20") || upper.contains("RTX 30")
 }
 
 #[cfg(test)]
