@@ -3802,11 +3802,57 @@ fn compact_token() -> bool {
     }
 }
 
+/// One structure ready to be compacted by the list: what stands in its
+/// range now, and the tighter range it moves to.
+struct Compacted {
+    ready: Pending,
+    old_size: u64,
+    updatable: bool,
+    old_resource: ID3D12Resource,
+    old_lease: Option<Arc<Lease>>,
+    new: Arc<Lease>,
+    new_resource: ID3D12Resource,
+    new_gpu: u64,
+    new_size: u64,
+    span: Option<Arc<Span>>,
+    range: Option<OwnedRange>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+    holds: Option<Arc<Holds>>,
+}
+
+/// The distinct keys of `keys`, in first-seen order: one barrier for every
+/// resource, however many structures share it (bottom levels of one slab).
+fn distinct<T: Copy + std::hash::Hash + Eq>(keys: impl Iterator<Item = T>) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    keys.filter(|key| seen.insert(*key)).collect()
+}
+
+#[cfg(test)]
+mod distinct_tests {
+    use super::distinct;
+
+    /// The barrier batches keep one barrier for every resource, so a
+    /// compaction never drops a structure's source or destination.
+    #[test]
+    fn one_barrier_per_distinct_resource_in_first_seen_order() {
+        assert_eq!(distinct([7usize, 9, 7, 3, 9, 7].into_iter()), vec![7, 9, 3]);
+        assert_eq!(distinct([1usize].into_iter()), vec![1]);
+        assert_eq!(distinct(std::iter::empty::<usize>()), Vec::<usize>::new());
+    }
+}
+
 /// Compacts the rehydrated static bottom levels whose sizes the card has written, on this
 /// list before its builds (so this list's instance tables and top levels name the tighter
 /// ranges): each into a range of its own, as D3D12's compacting copy makes it, and the map's
 /// entry moves to it. The structure it stood in, and the new range, are held until the list
 /// has run; a top level built before keeps the range it was built with (its [`Holds`]).
+///
+/// The barriers and copies are batched: one UAV barrier covers every source
+/// resource the copies read (each distinct one once), the copies run
+/// back to back (every source is read-only and every destination is a
+/// freshly leased, disjoint range), and one UAV barrier covers every
+/// destination. A frame with 16 ready structures emits 2 barrier calls
+/// instead of 32.
 fn compact_ready(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let queued = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -3816,6 +3862,7 @@ fn compact_ready(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         std::mem::take(&mut *pending)
     };
     let mut left = Vec::new();
+    let mut batch: Vec<Compacted> = Vec::new();
     for ready in queued {
         // What stands there now: only the structure that was built at that range.
         let standing = map_read().as_ref().and_then(|m| m.get(&ready.dest)).and_then(|s| {
@@ -3847,53 +3894,87 @@ fn compact_ready(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         };
         let new = Arc::new(lease);
         let (new_gpu, new_resource, new_size) = (new.gpu, new.resource.clone(), new.len);
-        l.noted_barrier();
-        // SAFETY: an open list; both structures live while the list holds them.
-        unsafe {
-            crate::xray_deep::resource_barrier(
-                &l.list,
-                &[uav_barrier_for(&old_resource)],
-                crate::xray_deep::BarrierSite::RtCopyUav,
-            );
+        batch.push(Compacted {
+            ready,
+            old_size,
+            updatable,
+            old_resource,
+            old_lease,
+            new,
+            new_resource,
+            new_gpu,
+            new_size,
+            span,
+            range,
+            ranges,
+            holds,
+        });
+    }
+    if batch.is_empty() {
+        if !left.is_empty() {
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
+        }
+        return;
+    }
+    // One UAV barrier for every source, and one for every destination, each
+    // resource once however many structures share it (a slab's bottom levels
+    // of 4 MiB are one resource).
+    let mut by_key: std::collections::HashMap<usize, &ID3D12Resource> = Default::default();
+    for c in &batch {
+        by_key.entry(c.old_resource.as_raw() as usize).or_insert(&c.old_resource);
+        by_key.entry(c.new_resource.as_raw() as usize).or_insert(&c.new_resource);
+    }
+    let pre: Vec<_> = distinct(batch.iter().map(|c| c.old_resource.as_raw() as usize))
+        .into_iter()
+        .map(|key| uav_barrier_for(by_key[&key]))
+        .collect();
+    let post: Vec<_> = distinct(batch.iter().map(|c| c.new_resource.as_raw() as usize))
+        .into_iter()
+        .map(|key| uav_barrier_for(by_key[&key]))
+        .collect();
+    l.noted_barrier();
+    // SAFETY: an open list; every structure named lives while the list holds
+    // it, and the copies write disjoint ranges of freshly leased slabs.
+    unsafe {
+        crate::xray_deep::resource_barrier(&l.list, &pre, crate::xray_deep::BarrierSite::RtCopyUav);
+        for c in &batch {
             l4.CopyRaytracingAccelerationStructure(
-                new_gpu,
-                ready.gpu,
+                c.new_gpu,
+                c.ready.gpu,
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
             );
-            crate::xray_deep::resource_barrier(
-                &l.list,
-                &[uav_barrier_for(&new_resource)],
-                crate::xray_deep::BarrierSite::RtCopyUav,
-            );
         }
+        crate::xray_deep::resource_barrier(&l.list, &post, crate::xray_deep::BarrierSite::RtCopyUav);
+    }
+    for c in batch {
         // Held before the map is written: a structure rebuilt meanwhile must not leave the
         // copy's range free while the list may still write it.
-        l.keep(&old_resource);
-        l.keep(&new_resource);
-        if let Some(old) = old_lease {
+        l.keep(&c.old_resource);
+        l.keep(&c.new_resource);
+        if let Some(old) = c.old_lease {
             l.hold(Box::new(old));
         }
-        l.hold(Box::new(new.clone()));
+        l.hold(Box::new(c.new.clone()));
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
-        if !m.get(&ready.dest).is_some_and(|s| !s.top && s.gpu == ready.gpu) {
+        if !m.get(&c.ready.dest).is_some_and(|s| !s.top && s.gpu == c.ready.gpu) {
             C[C_REHYDRATE_STALE].fetch_add(1, Ordering::Relaxed);
             continue;
         }
         put(
             m,
-            ready.dest,
+            c.ready.dest,
             Structure {
-                resource: new_resource,
-                gpu: new_gpu,
-                size: new_size,
-                lease: Some(new),
-                span,
+                resource: c.new_resource,
+                gpu: c.new_gpu,
+                size: c.new_size,
+                lease: Some(c.new),
+                span: c.span,
                 top: false,
-                updatable,
-                holds,
-                range,
-                ranges,
+                updatable: c.updatable,
+                holds: c.holds,
+                range: c.range,
+                ranges: c.ranges,
                 // (the destination of a compacting copy is not compactable again)
                 compactable: false,
                 compacted: None,
@@ -3901,7 +3982,7 @@ fn compact_ready(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
             },
         );
         C[C_REHYDRATE_COMPACTED].fetch_add(1, Ordering::Relaxed);
-        C[C_REHYDRATE_SAVED_BYTES].fetch_add(old_size.saturating_sub(new_size), Ordering::Relaxed);
+        C[C_REHYDRATE_SAVED_BYTES].fetch_add(c.old_size.saturating_sub(c.new_size), Ordering::Relaxed);
     }
     if !left.is_empty() {
         PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
