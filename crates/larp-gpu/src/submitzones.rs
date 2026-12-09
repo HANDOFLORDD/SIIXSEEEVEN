@@ -87,6 +87,39 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// X-Ray v3 active `Host::submit` stage timer: `(stage_idx, entered_at)`.
+    static XRAY_STAGE: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn submit_stage_idx(place: Place) -> Option<usize> {
+    match place {
+        Place::Lock => Some(0),
+        Place::Plan => Some(1),
+        Place::Blocked => Some(2),
+        Place::Sweep => Some(3),
+        Place::Begin => Some(4),
+        Place::AskOnce => Some(5),
+        Place::Steps => Some(6),
+        Place::Preludes => Some(7),
+        Place::Flush => Some(8),
+        Place::Snapshots => Some(9),
+        Place::PiecesSend => Some(10),
+        Place::TextureSend => Some(11),
+        Place::SmallSend => Some(12),
+        Place::CardBefore => Some(13),
+        Place::Execute => Some(14),
+        Place::After => Some(15),
+        Place::Sync => Some(16),
+        _ => None,
+    }
+}
+
+#[inline]
+fn xray_finish_stage() {
+    if let Some((idx, started)) = XRAY_STAGE.take() {
+        crate::xray_deep::record_submit_stage(idx, started.elapsed().as_micros() as u64);
+    }
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +162,43 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    xray_outer: Option<(usize, std::time::Instant)>,
+    xray_submit: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, xray_outer: None, xray_submit: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, xray_outer: None, xray_submit: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let xray_on = crate::xray_deep::enabled();
+    let xray_outer = if xray_on {
+        crate::xray_deep::record_submit_start();
+        XRAY_STAGE.replace(Some((0, std::time::Instant::now())))
+    } else {
+        None
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, xray_outer, xray_submit: xray_on };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, xray_outer, xray_submit: xray_on }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.xray_submit {
+            xray_finish_stage();
+            XRAY_STAGE.set(self.xray_outer.take());
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +213,12 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::xray_deep::enabled() {
+        xray_finish_stage();
+        if let Some(idx) = submit_stage_idx(place) {
+            XRAY_STAGE.set(Some((idx, std::time::Instant::now())));
+        }
+    }
     if !larp_tracy::ON {
         return;
     }

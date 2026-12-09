@@ -483,8 +483,12 @@ fn make_heap(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Opt
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let started = crate::xray_deep::enabled().then(std::time::Instant::now);
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    if let Some(t) = started {
+        crate::xray_deep::record_create_heap(crate::xray_deep::HeapSite::TexHeap, desc.SizeInBytes, t.elapsed().as_micros() as u64);
+    }
     crate::spiketrace::record_heap_create();
     let heap = made.ok().and(heap)?;
     crate::made::at("heap of placed buffers", heap_size);

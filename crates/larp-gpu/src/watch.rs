@@ -397,9 +397,11 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
+        let us = started.elapsed().as_micros() as u64;
         add(C::Watches, 1);
-        add(C::WatchUs, started.elapsed().as_micros() as u64);
-        slow(started.elapsed().as_micros() as u64);
+        add(C::WatchUs, us);
+        slow(us);
+        crate::xray_deep::record_write_watch(false, count as u64, us);
     }
     let now = j.ahead_asked;
     let Journal { found, written, .. } = j;
@@ -505,9 +507,11 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
+        let us = started.elapsed().as_micros() as u64;
         add(C::Watches, 1);
-        add(C::WatchUs, started.elapsed().as_micros() as u64);
-        slow(started.elapsed().as_micros() as u64);
+        add(C::WatchUs, us);
+        slow(us);
+        crate::xray_deep::record_write_watch(true, count as u64, us);
     }
     j.asked += 1;
     let now = j.asked;

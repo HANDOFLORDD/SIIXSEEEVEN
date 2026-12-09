@@ -793,6 +793,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
         });
+        crate::xray_deep::record_queue_span(queue, t[0], end);
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
         return;
@@ -1022,6 +1023,9 @@ pub(crate) fn report() {
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
+            if queue == crate::queues::GRAPHICS && (behind as u8 & WAIT_COPY) != 0 && s.ticks > 0 {
+                crate::xray_deep::record_copy_wait_gpu_ticks(s.ticks);
+            }
             if s.stretches > 0 {
                 let (late, lead) = (gaps.sent_late[behind], gaps.sent_lead[behind]);
                 stood.push(format!(
@@ -1092,6 +1096,7 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+    crate::xray_deep::report(frames);
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];

@@ -118,6 +118,7 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(self.align);
+        let mut wrapped = false;
         if !self.has_room(piece) {
             let finished = crate::host::finished();
             let free = self
@@ -129,7 +130,9 @@ impl Staging {
             };
             self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
+            wrapped = true;
         }
+        crate::xray_deep::record_staging_cut(piece, wrapped);
         Ok(self.cut_current(piece))
     }
 
@@ -236,7 +239,11 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
+        let started = crate::xray_deep::enabled().then(std::time::Instant::now);
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        if let Some(t) = started {
+            crate::xray_deep::record_staging_alloc(self.own, bytes, t.elapsed().as_micros() as u64);
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());

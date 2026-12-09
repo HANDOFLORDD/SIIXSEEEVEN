@@ -2641,6 +2641,7 @@ impl State {
         let gpu_cpu = host_heap.cpu(index);
         // SAFETY: `host_cpu` holds a freshly created non-shader-visible UAV and `gpu_cpu`
         // is a dynamic slot of `host_heap`.
+        let started = crate::xray_deep::enabled().then(std::time::Instant::now);
         unsafe {
             device.CopyDescriptorsSimple(
                 1,
@@ -2648,6 +2649,9 @@ impl State {
                 host_cpu,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
+        }
+        if let Some(t) = started {
+            crate::xray_deep::record_copy_simple(false, 1, t.elapsed().as_micros() as u64);
         }
         host_heap.set_shift(index, 0);
         crate::shows::wrote(gpu_cpu, Some(resource), "as a clear UAV");

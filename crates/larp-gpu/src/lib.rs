@@ -118,6 +118,7 @@ mod safecopy;
 mod singleflight;
 mod spiketrace;
 mod staging;
+mod xray_deep;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]

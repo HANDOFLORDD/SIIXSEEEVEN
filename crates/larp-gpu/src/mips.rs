@@ -565,7 +565,8 @@ fn push_ops(queue: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
         queue.push(op);
     }
     if added > 0 {
-        PENDING_UPLOAD_BYTES.fetch_add(added, Relaxed);
+        let now = PENDING_UPLOAD_BYTES.fetch_add(added, Relaxed) + added;
+        crate::xray_deep::sample_mip_pending(now);
     }
 }
 

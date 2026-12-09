@@ -274,7 +274,16 @@ pub(crate) fn remake(handle: u64, by: host::By) {
         return;
     };
     if let Some(Some(host)) = heap.host.get() {
+        let started = crate::xray_deep::enabled().then(std::time::Instant::now);
         host.remake(index, handle, by);
+        if let Some(t) = started {
+            let idx = match by {
+                host::By::Drain => 0,
+                host::By::Write => 1,
+                host::By::Draw => 2,
+            };
+            crate::xray_deep::record_remake(idx, t.elapsed().as_micros() as u64);
+        }
     }
 }
 
@@ -1108,6 +1117,7 @@ fn wait_for(resource: usize, handle: u64) {
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    let started = crate::xray_deep::enabled().then(std::time::Instant::now);
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
     let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1115,6 +1125,8 @@ pub(crate) fn make_waiting() {
         crate::resource::host_copy_stated(resource as This);
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    let made_count = made.len() as u64;
+    let mut mirrored_slots = 0u64;
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1135,8 +1147,12 @@ pub(crate) fn make_waiting() {
             };
             if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
+                mirrored_slots += 1;
             }
         }
+    }
+    if let Some(t) = started {
+        crate::xray_deep::record_make_waiting(made_count, mirrored_slots, t.elapsed().as_micros() as u64);
     }
 }
 
@@ -1700,6 +1716,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
+    let started = crate::xray_deep::enabled().then(std::time::Instant::now);
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
@@ -1720,6 +1737,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }
+    }
+    if let Some(t) = started {
+        crate::xray_deep::record_copy_simple(true, u64::from(count), t.elapsed().as_micros() as u64);
     }
 }
 

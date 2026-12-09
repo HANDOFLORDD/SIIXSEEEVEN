@@ -127,6 +127,12 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// True when running on native Windows D3D12 (false under vkd3d-proton).
+    #[cfg(feature = "diagnostics")]
+    native: bool,
+    /// True when `D3D12_FEATURE_DATA_D3D12_OPTIONS3::CopyQueueTimestampQueriesSupported` is set.
+    #[cfg(feature = "diagnostics")]
+    copy_ts_supported: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2383,6 +2389,12 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let copy_ts_supported = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.CopyQueueTimestampQueriesSupported.as_bool();
+        tracing::info!(native, copy_ts_supported, "host device: copy queue timestamp queries");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2451,6 +2463,10 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            #[cfg(feature = "diagnostics")]
+            native,
+            #[cfg(feature = "diagnostics")]
+            copy_ts_supported,
         })
     }
 }
@@ -6510,6 +6526,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     crate::spiketrace::record_gpu_wait_us(us);
+    crate::xray_deep::record_drain(why, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -7596,7 +7613,11 @@ impl Host {
                 crate::submits::record_list(crate::submits::Why::Readback);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::SmallOwned, t.elapsed().as_micros() as u64);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -7703,7 +7724,11 @@ impl Host {
                 crate::submits::record_list(crate::submits::Why::Readback);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::SmallOwned, t.elapsed().as_micros() as u64);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -7835,14 +7860,21 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let copy_tok = crate::xray_deep::copy_ts_begin(&list);
                         for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, r_idx, &mut local);
                         }
+                        let expected_fence = self.copy_sent.load(Ordering::Acquire) + 1;
+                        crate::xray_deep::copy_ts_end(&list, copy_tok, expected_fence);
                         list.Close()?;
+                        let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if let Some(t) = ecl_t {
+                            crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::CopyQueue, t.elapsed().as_micros() as u64);
+                        }
                         crate::spiketrace::record_copy_list();
                         Ok(())
                     })
@@ -7851,6 +7883,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                crate::xray_deep::note_copy_payload(&local);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -7872,9 +7905,16 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let copy_tok = crate::xray_deep::copy_ts_begin(&list);
                     emit_run(&list, r_idx, &mut local);
+                    let expected_fence = self.copy_sent.load(Ordering::Acquire) + 1;
+                    crate::xray_deep::copy_ts_end(&list, copy_tok, expected_fence);
                     list.Close()?;
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::CopyQueue, t.elapsed().as_micros() as u64);
+                    }
                     crate::spiketrace::record_copy_list();
                     Ok(())
                 })
@@ -7883,6 +7923,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            crate::xray_deep::note_copy_payload(&local);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -7919,6 +7960,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        let wait_t = crate::xray_deep::enabled().then(std::time::Instant::now);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -7929,6 +7971,9 @@ impl Host {
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+            if let Some(t) = wait_t {
+                crate::xray_deep::record_copy_wait(true, t.elapsed().as_micros() as u64);
+            }
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -7938,6 +7983,9 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        if let Some(t) = wait_t {
+            crate::xray_deep::record_copy_wait(false, t.elapsed().as_micros() as u64);
+        }
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -8098,7 +8146,11 @@ impl Host {
                     crate::submits::record_list(crate::submits::Why::TextureUpload);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if let Some(t) = ecl_t {
+                            crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::TexUpload, t.elapsed().as_micros() as u64);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -8149,6 +8201,8 @@ impl Host {
         crate::mips::submission();
         let budget_ms = crate::mips::time_budget_ms();
         let backlog_cap = crate::mips::max_backlog_bytes();
+        let entry_pending = crate::mips::pending_upload_bytes();
+        crate::xray_deep::sample_mip_pending(entry_pending);
         let presented = crate::queue::presented();
         // Unbounded: the wall clock is off, the title is still entering the
         // world (the spawn-in textures and car meshes must not be held back),
@@ -8158,10 +8212,12 @@ impl Host {
         // What is left of the frame's wall clock (a present begins a frame,
         // so several submissions of one frame share the one budget).
         let remaining_us = if unbounded { u64::MAX } else { crate::mips::remaining_us(presented, budget_ms) };
+        let mut valve_changes = 0u64;
+        let mut valve_bytes = 0u64;
         let first = if unbounded {
             crate::mips::take_budgeted(crate::mips::budget())
         } else if remaining_us == 0
-            && !crate::mips::backlog_exceeded(crate::mips::pending_upload_bytes(), backlog_cap)
+            && !crate::mips::backlog_exceeded(entry_pending, backlog_cap)
         {
             // The frame's wall clock is spent already and staging backlog is
             // healthy: only the instant binds (a show with no bytes) go this
@@ -8171,7 +8227,12 @@ impl Host {
             // A frame's first change always goes whole, and an over-backlog
             // queue bypasses the per-frame time cap until it drops back below
             // `LARP_MIP_MAX_BACKLOG_MB`.
-            crate::mips::take_one_change().unwrap_or_default()
+            let ops = crate::mips::take_one_change().unwrap_or_default();
+            if remaining_us == 0 && !ops.is_empty() {
+                valve_changes += 1;
+                valve_bytes += entry_pending.saturating_sub(crate::mips::pending_upload_bytes());
+            }
+            ops
         };
         if first.is_empty() {
             return;
@@ -8443,10 +8504,14 @@ impl Host {
                 batch.record(&list, &first);
                 if !unbounded {
                     loop {
-                        if std::time::Instant::now() < deadline
-                            || crate::mips::backlog_exceeded(crate::mips::pending_upload_bytes(), backlog_cap)
-                        {
+                        let past_deadline = std::time::Instant::now() >= deadline;
+                        let pending_now = crate::mips::pending_upload_bytes();
+                        if !past_deadline || crate::mips::backlog_exceeded(pending_now, backlog_cap) {
                             let Some(ops) = crate::mips::take_one_change() else { break };
+                            if past_deadline {
+                                valve_changes += 1;
+                                valve_bytes += pending_now.saturating_sub(crate::mips::pending_upload_bytes());
+                            }
                             batch.record(&list, &ops);
                         } else {
                             // Past the frame's wall clock and backlog is under
@@ -8460,12 +8525,20 @@ impl Host {
                         }
                     }
                 }
+                if valve_changes > 0 {
+                    crate::xray_deep::record_mip_valve_trigger(valve_changes, valve_bytes);
+                }
+                crate::xray_deep::sample_mip_pending(crate::mips::pending_upload_bytes());
                 batch.rest(&list);
                 crate::cardzones::layer_close(&list);
                 crate::submits::record_list(crate::submits::Why::MipCopy);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::MipCopy, t.elapsed().as_micros() as u64);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -8579,7 +8652,11 @@ impl Host {
                 crate::submits::record_list(crate::submits::Why::TextureUpload);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::ObjSend, t.elapsed().as_micros() as u64);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -8951,7 +9028,11 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if let Some(t) = ecl_t {
+                            crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::CardBefore, t.elapsed().as_micros() as u64);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -8990,7 +9071,11 @@ impl Host {
                     crate::submits::record_list(crate::submits::Why::CopyBack);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if let Some(t) = ecl_t {
+                            crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::CardBefore, t.elapsed().as_micros() as u64);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -9060,15 +9145,19 @@ impl Host {
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    crate::xray_deep::resource_barrier(
+                        list,
+                        &[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }],
+                        crate::xray_deep::BarrierSite::CardCompareNull,
+                    );
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -9100,7 +9189,7 @@ impl Host {
                             }
                         }
                         let writes: Vec<D3D12_RESOURCE_BARRIER> = wrote.iter().map(uav_barrier_for).collect();
-                        list.ResourceBarrier(&writes);
+                        crate::xray_deep::resource_barrier(list, &writes, crate::xray_deep::BarrierSite::OtherUav);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -9245,7 +9334,11 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                if let Some(t) = ecl_t {
+                    crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::RelayFetch, t.elapsed().as_micros() as u64);
+                }
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
@@ -9394,7 +9487,11 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                 graphics.ExecuteCommandLists(&lists);
+                if let Some(t) = ecl_t {
+                    crate::xray_deep::record_ecl(lists.len(), crate::xray_deep::EclTrigger::RelayFetch, t.elapsed().as_micros() as u64);
+                }
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -9702,6 +9799,7 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             presents_landed(last);
         }
+        crate::xray_deep::drain_completed();
         self.log_messages();
         {
             let mut line = line();
@@ -9833,7 +9931,11 @@ impl Host {
                     }
                     list.Close()?;
                     crate::submits::record_list(crate::submits::Why::CopyBack);
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::RelayFetch, t.elapsed().as_micros() as u64);
+                    }
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -9894,6 +9996,7 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
+        let wait_t = crate::xray_deep::enabled().then(std::time::Instant::now);
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
@@ -9907,6 +10010,9 @@ impl Host {
         waited[queue] = value;
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
+        if let Some(t) = wait_t {
+            crate::xray_deep::record_compute_order_wait(t.elapsed().as_micros() as u64);
+        }
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
@@ -9928,6 +10034,51 @@ impl Host {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
             Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
         }
+    }
+
+    /// `(gpu_tick, cpu_qpc, gpu_hz)` for host queue `queue` (Direct=0, Compute=1).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn queue_clock_calibrated(&self, queue: usize) -> Option<(u64, u64, u64)> {
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: plain queries of our queue.
+        unsafe {
+            self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
+        }
+    }
+
+    /// `(gpu_tick, cpu_qpc, gpu_hz)` for `self.copy_queue` when native copy timestamps are supported.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn copy_clock_calibrated(&self) -> Option<(u64, u64, u64)> {
+        if !self.copy_ts_usable() {
+            return None;
+        }
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: plain queries of our copy queue after verifying `CopyQueueTimestampQueriesSupported`.
+        unsafe {
+            self.copy_queue.GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, ours, self.copy_queue.GetTimestampFrequency().ok()?))
+        }
+    }
+
+    /// True only on native Windows D3D12 when `CopyQueueTimestampQueriesSupported` is true.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn copy_ts_usable(&self) -> bool {
+        self.native && self.copy_ts_supported
+    }
+
+    /// Completed fence value for host queue `queue` (non-blocking query).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn completed_fence(&self, queue: usize) -> u64 {
+        // SAFETY: plain non-blocking fence query.
+        unsafe { self.fences[queue].GetCompletedValue() }
+    }
+
+    /// Completed fence value for `self.copy_fence` (non-blocking query).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn completed_copy_fence(&self) -> u64 {
+        // SAFETY: plain non-blocking fence query.
+        unsafe { self.copy_fence.GetCompletedValue() }
     }
 
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
@@ -10036,6 +10187,16 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<u64> {
+        self.send_lists_as(submitted, queue, lists, false)
+    }
+
+    fn send_lists_as(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        sync: bool,
+    ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
@@ -10043,8 +10204,19 @@ impl Host {
                 self.compute_used.store(true, Ordering::Release);
             }
             crate::cardzones::sending(self, queue);
+            let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            if let Some(t) = ecl_t {
+                let trig = if sync {
+                    crate::xray_deep::EclTrigger::SyncSubmit
+                } else if lists.len() == 1 {
+                    crate::xray_deep::EclTrigger::TitleSolo
+                } else {
+                    crate::xray_deep::EclTrigger::TitleBatch
+                };
+                crate::xray_deep::record_ecl(lists.len(), trig, t.elapsed().as_micros() as u64);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10056,7 +10228,11 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
-        self.signal(submitted, queue)
+        let value = self.signal(submitted, queue)?;
+        if queue == crate::queues::GRAPHICS && !lists.is_empty() {
+            crate::xray_deep::on_direct_submitted(lists, value);
+        }
+        Ok(value)
     }
 
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
@@ -10079,9 +10255,22 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
+            let slice = &lists[start..end];
+            let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
-            marks.push(self.signal(submitted, queue)?);
+            unsafe { self.queues[queue].ExecuteCommandLists(slice) };
+            if let Some(t) = ecl_t {
+                crate::xray_deep::record_ecl(
+                    slice.len(),
+                    crate::xray_deep::EclTrigger::ComputeSplit,
+                    t.elapsed().as_micros() as u64,
+                );
+            }
+            let mark = self.signal(submitted, queue)?;
+            if queue == crate::queues::GRAPHICS {
+                crate::xray_deep::on_direct_submitted(slice, mark);
+            }
+            marks.push(mark);
             crate::queues::marked(queue);
             // Each group is a submission of its own on the queue, split off
             // at a bottom-of-pipe write the card may wait for.
@@ -10466,7 +10655,11 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
+            let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            if let Some(t) = ecl_t {
+                crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::RunOwn, t.elapsed().as_micros() as u64);
+            }
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
@@ -11103,7 +11296,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists_as(&mut submitted, crate::queues::GRAPHICS, group, true).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -16618,8 +16811,12 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let started = crate::xray_deep::enabled().then(std::time::Instant::now);
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        if let Some(t) = started {
+            crate::xray_deep::record_create_heap(crate::xray_deep::HeapSite::CardMem, desc.SizeInBytes, t.elapsed().as_micros() as u64);
+        }
         crate::spiketrace::record_heap_create();
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,

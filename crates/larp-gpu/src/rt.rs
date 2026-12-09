@@ -2367,7 +2367,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         };
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            crate::xray_deep::resource_barrier(
+                &l.list,
+                &[uav_barrier_for(&from_resource)],
+                crate::xray_deep::BarrierSite::RtCopyUav,
+            );
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         let copied_pool = need_copy && from_range.is_some() && range.is_some();
@@ -2393,9 +2397,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
             if copied_pool {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                crate::xray_deep::resource_barrier(
+                    &l.list,
+                    &[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)],
+                    crate::xray_deep::BarrierSite::RtCopyUav,
+                );
             } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                crate::xray_deep::resource_barrier(
+                    &l.list,
+                    &[uav_barrier_for(&resource)],
+                    crate::xray_deep::BarrierSite::RtCopyUav,
+                );
             }
         }
         l.keep(&from_resource);
@@ -3201,7 +3213,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            crate::xray_deep::resource_barrier(
+                &l.list,
+                &[uav_barrier_for(&ready.copies._pool)],
+                crate::xray_deep::BarrierSite::RtWriteCopiesUav,
+            );
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3218,7 +3234,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe {
+            crate::xray_deep::resource_barrier(
+                &l.list,
+                &barriers,
+                crate::xray_deep::BarrierSite::RtWriteCopiesUav,
+            );
+        }
         for w in &written {
             l.keep(w);
         }
@@ -3495,12 +3517,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
+    let has_tlas = descs.iter().any(|(_, k, _)| jobs[*k].top);
+    let has_blas = descs.iter().any(|(_, k, _)| !jobs[*k].top);
+    let (pre_site, post_site) = match (has_blas, has_tlas) {
+        (true, true) => (
+            crate::xray_deep::BarrierSite::RtPreMixedNull,
+            crate::xray_deep::BarrierSite::RtPostMixedNull,
+        ),
+        (false, true) => (
+            crate::xray_deep::BarrierSite::RtPreTlasNull,
+            crate::xray_deep::BarrierSite::RtPostTlasNull,
+        ),
+        _ => (
+            crate::xray_deep::BarrierSite::RtPreBlasNull,
+            crate::xray_deep::BarrierSite::RtPostBlasNull,
+        ),
+    };
     let mut before = vec![uav_barrier()];
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe { crate::xray_deep::resource_barrier(&l.list, &before, pre_site) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3528,7 +3566,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // buffers and the scratch memory the later builds of this list reuse;
         // the destinations are title addresses, not the resources `tops` holds,
         // so a barrier naming them cannot be made complete here.)
-        l4.ResourceBarrier(&[uav_barrier()]);
+        crate::xray_deep::resource_barrier(&l.list, &[uav_barrier()], post_site);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3639,7 +3677,13 @@ fn give_sizes(
         // SAFETY: an open list; the buffers written above are named, and the
         // list holds their copies (`refresh`).
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = written.iter().map(uav_barrier_for).collect();
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe {
+            crate::xray_deep::resource_barrier(
+                &l.list,
+                &barriers,
+                crate::xray_deep::BarrierSite::RtPostSizesUav,
+            );
+        }
     }
 }
 

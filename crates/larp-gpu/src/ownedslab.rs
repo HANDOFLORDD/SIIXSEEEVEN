@@ -551,8 +551,12 @@ fn make() -> Option<ID3D12Heap> {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let started = crate::xray_deep::enabled().then(std::time::Instant::now);
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    if let Some(t) = started {
+        crate::xray_deep::record_create_heap(crate::xray_deep::HeapSite::OwnedSlab, desc.SizeInBytes, t.elapsed().as_micros() as u64);
+    }
     let Some(heap) = made.as_ref().ok().and(heap) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

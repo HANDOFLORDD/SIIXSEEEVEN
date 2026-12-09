@@ -394,8 +394,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Flags: flags[n],
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let started = crate::xray_deep::enabled().then(std::time::Instant::now);
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        if let Some(t) = started {
+            crate::xray_deep::record_create_heap(crate::xray_deep::HeapSite::PoolHeap, desc.SizeInBytes, t.elapsed().as_micros() as u64);
+        }
         crate::spiketrace::record_heap_create();
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
