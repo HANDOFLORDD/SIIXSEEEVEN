@@ -538,6 +538,148 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     })
 }
 
+#[derive(Clone, Copy)]
+struct ClippedCopy {
+    orig_idx: usize,
+    at: u64,
+    len: u64,
+}
+
+/// The exact uncovered sub-ranges of every copy in `copies`, walking them from the last to the
+/// first (`get(i)` is `(destination, at, len)`): every byte is left to the LAST copy that names
+/// it, so the emitted ranges are pairwise disjoint, each byte crosses PCIe at most once, and no
+/// two emitted `CopyBufferRegion`s touch — one barrier-free copy list.
+fn clip_disjoint_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<ClippedCopy> {
+    let mut covered: FastMap<usize, Spans> = FastMap::default();
+    let mut out: Vec<ClippedCopy> = Vec::with_capacity(n);
+    let mut scratch = Vec::new();
+    for i in (0..n).rev() {
+        let (to, at, len) = get(i);
+        let end = at.saturating_add(len);
+        if end <= at {
+            continue;
+        }
+        let spans = covered.entry(to).or_default();
+        let mut cur = at;
+        for (&s, &e) in spans.0.range(..end) {
+            if e <= cur {
+                continue;
+            }
+            if s > cur {
+                out.push(ClippedCopy { orig_idx: i, at: cur, len: s.min(end) - cur });
+            }
+            cur = cur.max(e);
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            out.push(ClippedCopy { orig_idx: i, at: cur, len: end - cur });
+        }
+        spans.add(at, end, &mut scratch);
+    }
+    out
+}
+
+/// [`clip_disjoint_core`] of `copies`, kept in the copies' own buffers and bytes: sorted by
+/// destination buffer and offset so the copy queue reads each buffer's bytes in order.
+fn clip_disjoint_copies<'a>(copies: &[CopyRef<'a>]) -> Vec<CopyRef<'a>> {
+    let mut out: Vec<CopyRef<'a>> = clip_disjoint_core(copies.len(), |i| {
+        (copies[i].to.as_raw() as usize, copies[i].at, copies[i].len)
+    })
+    .into_iter()
+    .map(|c| {
+        let orig = &copies[c.orig_idx];
+        CopyRef {
+            class: orig.class,
+            to: orig.to,
+            from: orig.from,
+            offset: orig.offset + (c.at - orig.at),
+            at: c.at,
+            len: c.len,
+        }
+    })
+    .collect();
+    out.sort_unstable_by_key(|c| (c.to.as_raw() as usize, c.at));
+    out
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::clip_disjoint_core;
+
+    /// xorshift, so the fuzz is deterministic without a crate.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn clip_disjoint_copies_matches_byte_simulator_fuzz() {
+        const BUFFERS: usize = 3;
+        const SIZE: usize = 48;
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..5_000 {
+            let n = 1 + rng.below(12) as usize;
+            // (to, at, len, from, offset)
+            let mut copies = Vec::with_capacity(n);
+            for _ in 0..n {
+                let to = rng.below(BUFFERS as u64) as usize;
+                let from = rng.below(BUFFERS as u64) as usize;
+                let at = rng.below(SIZE as u64) as usize;
+                // Zero lengths, exact adjacency, full covers and splits all occur.
+                let len = rng.below((SIZE - at) as u64 + 1) as usize;
+                let offset = rng.below((SIZE - len) as u64 + 1) as usize;
+                copies.push((to, at, len, from, offset));
+            }
+            // Sources: each buffer gets a distinct byte pattern.
+            let sources: Vec<Vec<u8>> = (0..BUFFERS)
+                .map(|b| (0..SIZE).map(|i| (b * 37 + i * 11 + round) as u8).collect())
+                .collect();
+            // Ground truth: the copies in order, byte by byte.
+            let mut sequential = vec![vec![0u8; SIZE]; BUFFERS];
+            for &(to, at, len, from, offset) in &copies {
+                sequential[to][at..at + len].copy_from_slice(&sources[from][offset..offset + len]);
+            }
+            // The clipped copies: every byte gets the last writer's value.
+            let clipped = clip_disjoint_core(copies.len(), |i| {
+                let c = copies[i];
+                (c.0, c.1 as u64, c.2 as u64)
+            });
+            let mut emitted = vec![vec![0u8; SIZE]; BUFFERS];
+            let mut ranges: Vec<Vec<(u64, u64)>> = vec![Vec::new(); BUFFERS];
+            let mut emitted_bytes = 0u64;
+            for c in &clipped {
+                let &(to, at, _len, from, offset) = &copies[c.orig_idx];
+                let src = offset as u64 + (c.at - at as u64);
+                emitted[to][c.at as usize..(c.at + c.len) as usize]
+                    .copy_from_slice(&sources[from][src as usize..(src + c.len) as usize]);
+                ranges[to].push((c.at, c.at + c.len));
+                emitted_bytes += c.len;
+            }
+            assert_eq!(emitted, sequential, "round {round}: bytes must be bit-identical");
+            for r in &mut ranges {
+                r.sort_unstable();
+                for w in r.windows(2) {
+                    assert!(w[0].1 <= w[1].0, "round {round}: emitted ranges must be disjoint: {r:?}");
+                }
+            }
+            let original_bytes: u64 = copies.iter().map(|c| c.2 as u64).sum();
+            assert!(emitted_bytes <= original_bytes, "round {round}: clipping never adds bytes");
+        }
+    }
+}
+
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
@@ -7473,10 +7615,88 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        let (owned, zero_count) = self.drain_copy_queue_work(number, true);
+        if owned.is_empty() {
+            return;
+        }
+        if zero_count > 0 {
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
+        self.graphics_send(crate::queues::SEND_READBACK, |t| {
+            owned
+                .iter()
+                .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
+        });
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to send readback objects' bytes up"));
+        };
+        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        // SAFETY: the list's last submission finished; live buffers (held
+        // with the list until this one has).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                // The copies below write these copies' buffers: a UAV barrier
+                // names each once, instead of a NULL one that drains every SM
+                // for a set we know.
+                let writes: Vec<D3D12_RESOURCE_BARRIER> = unique_barriers(owned.iter().map(|send| &send.copy.buffer));
+                if !writes.is_empty() {
+                    list.ResourceBarrier(&writes);
+                }
+                for send in &owned {
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                }
+                crate::cardzones::layer_close(&list);
+                crate::submits::record_list(crate::submits::Why::Readback);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(t) = ecl_t {
+                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::SmallOwned, t.elapsed().as_micros() as u64);
+                    }
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_bytes: usize = 0;
+        for send in owned {
+            if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_up.push(send.upload);
+            }
+            held.push(send.copy);
+        }
+        if !retired_up.is_empty() {
+            retire_release(retired_bytes, retired_up);
+        }
+        keep_small(number, (lease, list), held);
+    }
+
+    /// The copy-queue portion of [`Host::small_and_heap_send`]: drains what is queued
+    /// (`ownedslab` zeros, `pieces`, `heapfeed`, and `OWNED_SENDS`' copies), sends it on the
+    /// copy queue and signals its fence at once, and returns the readback `owned` sends for the
+    /// graphics queue (`take_readback`; the early kick of `Host::submit` leaves them queued).
+    fn drain_copy_queue_work(
+        &self,
+        number: u64,
+        take_readback: bool,
+    ) -> (Vec<crate::shadow::OwnedSend>, usize) {
+        let _zone = larp_tracy::zone!("drain_copy_queue_work");
         let zeros = crate::ownedslab::take_zeros();
         let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
+            if take_readback {
+                crate::shadow::owned_sends(number)
+            } else {
+                crate::shadow::owned_sends_non_readback(number)
+            }
         } else {
             Vec::new()
         };
@@ -7540,7 +7760,14 @@ impl Host {
                     });
                 }
             }
+            let early_bytes = (!take_readback).then(|| copies.iter().map(|c| c.len).sum::<u64>());
             self.copy_send_refs(number, &copies);
+            // The copy queue starts at once: the graphics queue's wait for the copies
+            // (`Host::behind_copies`) then covers less of the submission's CPU work.
+            self.signal_copies();
+            if let Some(bytes) = early_bytes {
+                crate::xray_deep::record_early_copy_kick(bytes, 1);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -7580,67 +7807,24 @@ impl Host {
                 retire_release(retired_bytes, (retired_up, retired_shadows));
             }
         }
-        if owned.is_empty() {
+        (owned, zero_count)
+    }
+
+    /// The early kick of [`Host::submit`]: sends the copies queued at its entry to the copy
+    /// queue now, so they run under its CPU work (the object sends, the steps, the preludes)
+    /// instead of after it. Readback sends stay queued for
+    /// [`Host::small_and_heap_send`], which puts them on the graphics queue.
+    ///
+    /// Zero fills are left to the normal drain: its readback copies go behind them
+    /// ([`Host::small_and_heap_send`]'s `behind_copies`), and that wait is put where they are
+    /// sent. The frames that have none (the steady state) are the ones the kick helps.
+    fn early_copy_kick(&self, number: u64) {
+        if crate::ownedslab::has_zeros() {
             return;
         }
-        if zero_count > 0 {
-            self.behind_copies(crate::queues::GRAPHICS);
-        }
-        self.graphics_send(crate::queues::SEND_READBACK, |t| {
-            owned
-                .iter()
-                .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
-        });
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list to send readback objects' bytes up"));
-        };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
-        // SAFETY: the list's last submission finished; live buffers (held
-        // with the list until this one has).
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
-                // The copies below write these copies' buffers: a UAV barrier
-                // names each once, instead of a NULL one that drains every SM
-                // for a set we know.
-                let writes: Vec<D3D12_RESOURCE_BARRIER> = unique_barriers(owned.iter().map(|send| &send.copy.buffer));
-                if !writes.is_empty() {
-                    list.ResourceBarrier(&writes);
-                }
-                for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
-                }
-                crate::cardzones::layer_close(&list);
-                crate::submits::record_list(crate::submits::Why::Readback);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    if let Some(t) = ecl_t {
-                        crate::xray_deep::record_ecl(1, crate::xray_deep::EclTrigger::SmallOwned, t.elapsed().as_micros() as u64);
-                    }
-                    Ok(())
-                })?;
-                Ok(())
-            })()
-        };
-        if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
-        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-        let mut retired_bytes: usize = 0;
-        for send in owned {
-            if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                retired_up.push(send.upload);
-            }
-            held.push(send.copy);
-        }
-        if !retired_up.is_empty() {
-            retire_release(retired_bytes, retired_up);
-        }
-        keep_small(number, (lease, list), held);
+        let _zone = larp_tracy::zone!("early_copy_kick");
+        let (readback, _) = self.drain_copy_queue_work(number, false);
+        debug_assert!(readback.is_empty(), "the early kick takes no readback sends");
     }
 
     fn small_send(&self, number: u64) {
@@ -7817,6 +8001,20 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        // Cycle 16C: clip every copy to its exact uncovered destination ranges, so the batch is
+        // pairwise disjoint (the last writer of each byte survives) and one barrier-free list
+        // carries it (partial overlaps transferred redundant bytes and split the runs before).
+        let clipped = (crate::perf_flags::opt_heapfeed_clip() && copies.len() > 1)
+            .then(|| clip_disjoint_copies(copies));
+        if let Some(c) = &clipped
+            && !c.is_empty()
+        {
+            let bytes_in: u64 = copies.iter().map(|c| c.len).sum();
+            let bytes_out: u64 = c.iter().map(|c| c.len).sum();
+            crate::xray_deep::record_copy_clip(copies.len(), bytes_in, c.len(), bytes_out);
+        }
+        let copies: &[CopyRef<'_>] =
+            clipped.as_deref().filter(|c| !c.is_empty()).unwrap_or(copies);
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -10878,6 +11076,12 @@ impl Host {
         }
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
+        }
+        // Cycle 16C: the copies queued at this entry run under the CPU work below (object
+        // sends, steps, preludes) instead of after it, so the copy queue and the graphics
+        // queue overlap more of this submission (`Host::drain_copy_queue_work`).
+        if crate::perf_flags::opt_copy_batch() && crate::perf_flags::opt_early_copy_kick() {
+            self.early_copy_kick(this_submission);
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of

@@ -69,6 +69,18 @@ pub(crate) fn opt_copy_desc_fast() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_DESC_FAST", "CopyDescriptorsSimple identical-skip & CPU descriptor cache")
 }
 
+#[inline]
+pub(crate) fn opt_early_copy_kick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_EARLY_COPY_KICK", "early copy-queue kick at Host::submit entry")
+}
+
+#[inline]
+pub(crate) fn opt_heapfeed_clip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_HEAPFEED_CLIP", "exact interval-clipped disjoint copy-queue emission")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

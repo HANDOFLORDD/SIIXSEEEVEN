@@ -547,7 +547,31 @@ mod imp {
 
     // Cycle 16: early copy-queue kicks, interval-clipped disjoint copies, and the sparse
     // geometry-unmap waits that order them behind the copy queue.
+    static COPY_EARLY_KICKS: AtomicU64 = AtomicU64::new(0);
+    static COPY_EARLY_KICK_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_EARLY_KICK_RUNS: AtomicU64 = AtomicU64::new(0);
+    static COPY_CLIP_BATCHES: AtomicU64 = AtomicU64::new(0);
+    static COPY_CLIP_IN: AtomicU64 = AtomicU64::new(0);
+    static COPY_CLIP_OUT: AtomicU64 = AtomicU64::new(0);
+    static COPY_CLIP_BYTES_IN: AtomicU64 = AtomicU64::new(0);
+    static COPY_CLIP_BYTES_OUT: AtomicU64 = AtomicU64::new(0);
     static COPY_GEOM_UNMAP_WAITS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn record_early_copy_kick(bytes: u64, runs: u64) {
+        COPY_EARLY_KICKS.fetch_add(1, Ordering::Relaxed);
+        COPY_EARLY_KICK_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        COPY_EARLY_KICK_RUNS.fetch_add(runs, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_copy_clip(batch: usize, bytes_in: u64, out: usize, bytes_out: u64) {
+        COPY_CLIP_IN.fetch_add(batch as u64, Ordering::Relaxed);
+        COPY_CLIP_OUT.fetch_add(out as u64, Ordering::Relaxed);
+        COPY_CLIP_BYTES_IN.fetch_add(bytes_in, Ordering::Relaxed);
+        COPY_CLIP_BYTES_OUT.fetch_add(bytes_out, Ordering::Relaxed);
+        if out != batch {
+            COPY_CLIP_BATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     pub(super) fn record_geometry_unmap_wait() {
         COPY_GEOM_UNMAP_WAITS.fetch_add(1, Ordering::Relaxed);
@@ -1146,6 +1170,31 @@ mod imp {
             fw_parts.join("; ")
         );
 
+        // Cycle 16: early copy kicks, interval clipping, and geometry-unmap orderings.
+        let ek = COPY_EARLY_KICKS.swap(0, Ordering::Relaxed);
+        let ekb = COPY_EARLY_KICK_BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let ekr = COPY_EARLY_KICK_RUNS.swap(0, Ordering::Relaxed);
+        let cb = COPY_CLIP_BATCHES.swap(0, Ordering::Relaxed);
+        let ci = COPY_CLIP_IN.swap(0, Ordering::Relaxed);
+        let co = COPY_CLIP_OUT.swap(0, Ordering::Relaxed);
+        let cbi = COPY_CLIP_BYTES_IN.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let cbo = COPY_CLIP_BYTES_OUT.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let gu = COPY_GEOM_UNMAP_WAITS.swap(0, Ordering::Relaxed);
+        tracing::info!(
+            "[XRAY_V3] copy_kick frames={f:.0} early_kicks={:.2} early_kick_mb={:.2} early_kick_runs={:.2} \
+             clip_batches={:.2} clip_in={:.2} clip_out={:.2} clip_mb_in={:.2} clip_mb_out={:.2} \
+             geom_unmap_waits={:.3}",
+            ek as f64 / f,
+            ekb / f,
+            ekr as f64 / f,
+            cb as f64 / f,
+            ci as f64 / f,
+            co as f64 / f,
+            cbi / f,
+            cbo / f,
+            gu as f64 / f,
+        );
+
         // 3. ExecuteCommandLists batch histogram & solo-flush triggers
         let ecl_calls = ECL_TOTAL_CALLS.swap(0, Ordering::Relaxed);
         let ecl_lists = ECL_TOTAL_LISTS.swap(0, Ordering::Relaxed);
@@ -1598,6 +1647,33 @@ pub(crate) fn record_staging_pool_release(#[allow(unused_variables)] count: u64)
             return;
         }
         imp::record_staging_pool_release(count);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_early_copy_kick(#[allow(unused_variables)] bytes: u64, #[allow(unused_variables)] runs: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !enabled() {
+            return;
+        }
+        imp::record_early_copy_kick(bytes, runs);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_copy_clip(
+    #[allow(unused_variables)] batch: usize,
+    #[allow(unused_variables)] bytes_in: u64,
+    #[allow(unused_variables)] out: usize,
+    #[allow(unused_variables)] bytes_out: u64,
+) {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !enabled() {
+            return;
+        }
+        imp::record_copy_clip(batch, bytes_in, out, bytes_out);
     }
 }
 
