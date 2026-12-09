@@ -743,9 +743,14 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Rehydrated static bottom levels the layer compacted after their build, the bytes they
+/// saved, and the candidates whose structure was rebuilt or taken out before their copy.
+const C_REHYDRATE_COMPACTED: usize = 53;
+const C_REHYDRATE_SAVED_BYTES: usize = 54;
+const C_REHYDRATE_STALE: usize = 55;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 56;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -2096,6 +2101,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A rehydrate's: a static bottom level built with `ALLOW_COMPACTION` for the layer's own
+    /// compaction after the build (`LARP_OPT_RT_REHYDRATE_COMPACT`).
+    rehydrate_compact: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2251,6 +2259,13 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            // A static bottom level is built with room to compact, and the
+            // layer copies it to its size once the card has written that size
+            // (`LARP_OPT_RT_REHYDRATE_COMPACT`; [`compact_ready`]).
+            if compact_eligible(job.top, job.flags, rehydrate_compact_enabled()) {
+                job.flags |= ALLOW_COMPACTION;
+                job.rehydrate_compact = true;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2489,6 +2504,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
+        rehydrate_compact: false,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3036,6 +3052,50 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 }
 
 #[cfg(test)]
+mod rehydrate_compact_tests {
+    use super::{ALLOW_COMPACTION, ALLOW_UPDATE, compact_eligible, compact_on, worth_compacting};
+
+    #[test]
+    fn only_static_bottom_levels_are_compacted() {
+        assert!(compact_eligible(false, 0, true));
+        assert!(!compact_eligible(false, 0, false));
+        // (a top level's instances name bottom levels; compacting it saves little)
+        assert!(!compact_eligible(true, 0, true));
+        // (an updatable structure's bytes an update needs: never compacted)
+        assert!(!compact_eligible(false, ALLOW_UPDATE, true));
+        assert!(compact_eligible(false, ALLOW_COMPACTION | 0x4, true));
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_zero_false_off_or_no() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some(" ON "), Some("yes")] {
+            assert!(compact_on(on), "{on:?} leaves it on");
+        }
+        for off in [Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("0 ")] {
+            assert!(!compact_on(off), "{off:?} turns it off");
+        }
+    }
+
+    #[test]
+    fn a_saving_is_at_least_fifteen_percent_and_four_kib() {
+        // (half the bytes: a copy well paid for)
+        assert!(worth_compacting(1 << 20, 500 << 10));
+        assert!(worth_compacting(1_000_000, 700_000));
+        // (nothing written yet, or nothing to save)
+        assert!(!worth_compacting(1 << 20, 0));
+        assert!(!worth_compacting(1 << 20, 1 << 20));
+        assert!(!worth_compacting(0, 0));
+        // (15% of a 16 KiB structure is under 4 KiB: not worth the copy;
+        // 25% of 32 KiB saves 8 KiB)
+        assert!(!worth_compacting(16 << 10, 13 << 10));
+        assert!(worth_compacting(32 << 10, 24 << 10));
+        // (one byte under the saving, and a size that is over the structure)
+        assert!(!worth_compacting(1 << 20, (1 << 20) - 1));
+        assert!(!worth_compacting(1 << 20, (1 << 20) + 1));
+    }
+}
+
+#[cfg(test)]
 mod indexed_table_tests {
     use super::next_indexed;
 
@@ -3105,6 +3165,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Rehydrated structures whose compacted sizes the card has written: compacted first,
+    // so this list's instance tables and top levels name the tighter ranges.
+    compact_ready(l, &l4);
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3416,6 +3479,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            // A rehydrated static bottom level built for the layer's compaction: its size is
+            // read once this list has run ([`RehydrateSized`]).
+            if job.rehydrate_compact
+                && let Some(slot) = &slot
+            {
+                l.hold(Box::new(RehydrateSized { dest: job.dest, gpu, size, slot: slot.clone() }));
+            }
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -3589,6 +3659,216 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+/// An update's build flag (`ALLOW_UPDATE`), which a rehydrate never keeps ([`rehydrated`]).
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// The most rehydrated static bottom levels compacted in one frame: compaction is a
+/// copy of structure memory, and sixteen a frame never makes a spike.
+const COMPACT_MOST: u32 = 16;
+/// The most candidates waiting for a list to compact them on: a queue of the frames a
+/// warmup's rehydrates need, beyond which a candidate is let go of.
+const COMPACT_PENDING_MOST: usize = 4096;
+
+/// `LARP_OPT_RT_REHYDRATE_COMPACT`, on unless set to `0`, `false`, `off` or `no`.
+fn rehydrate_compact_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = compact_on(std::env::var("LARP_OPT_RT_REHYDRATE_COMPACT").ok().as_deref());
+        tracing::info!(
+            on,
+            "host ray tracing: streamed static structures are built for compaction and compacted after their \
+             build (LARP_OPT_RT_REHYDRATE_COMPACT)"
+        );
+        on
+    })
+}
+
+/// Whether a switch's value leaves its optimization on: unset, or anything but `0` /
+/// `false` / `off` / `no` (trimmed first).
+fn compact_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| {
+        !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no"))
+    })
+}
+
+/// Whether a rehydrate's job is one the layer compacts after its build: a bottom level,
+/// never updated, with the switch on.
+fn compact_eligible(top: bool, flags: u32, on: bool) -> bool {
+    on && !top && flags & ALLOW_UPDATE == 0
+}
+
+/// Whether a compacted size is worth a copy: 15% or more saved, and 4 KiB or more (a copy
+/// of less would not pay for its record).
+fn worth_compacting(size: u64, compacted: u64) -> bool {
+    compacted > 0 && compacted.saturating_add(4096) <= size && compacted.saturating_mul(100) <= size.saturating_mul(85)
+}
+
+/// A rehydrated static bottom level built with `ALLOW_COMPACTION`, whose compacted size the
+/// card writes into its call's post-build buffer. Held by the list that built it; dropped
+/// when the list has run ([`crate::host::HostList::clear`]), which is when the size is read
+/// and the structure is queued for its copy ([`PENDING`]).
+struct RehydrateSized {
+    /// The structure's title address (its place in the map).
+    dest: u64,
+    /// The range's card address, as built.
+    gpu: u64,
+    /// The range's bytes, as built.
+    size: u64,
+    /// The card's answer: the post-build buffer and the qword in it.
+    slot: (Arc<PostBuild>, u32),
+}
+
+impl Drop for RehydrateSized {
+    fn drop(&mut self) {
+        // The card wrote it when the list ran, which this drop follows; 0 when the build
+        // never ran (the list had no scratch, a structure was refused).
+        let compacted = Structure::qword(&self.slot);
+        if !worth_compacting(self.size, compacted) {
+            return;
+        }
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() < COMPACT_PENDING_MOST {
+            pending.push(Pending { dest: self.dest, gpu: self.gpu, compacted });
+        }
+    }
+}
+
+/// A rehydrated structure whose compacted size the card has written: compacted on a later
+/// list than the one that built it, or on this one if it was that list's.
+struct Pending {
+    dest: u64,
+    gpu: u64,
+    compacted: u64,
+}
+
+/// The structures waiting for a list to compact them, and the frame whose
+/// [`COMPACT_MOST`] copies are not all made (its high half) and how many were (its low
+/// half).
+static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+static COMPACTED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Claims one of this frame's [`COMPACT_MOST`] compactions: false once they are spent.
+fn compact_token() -> bool {
+    let frame = crate::frame::current() as u32;
+    loop {
+        let at = COMPACTED_AT.load(Ordering::Relaxed);
+        let (seen, made) = ((at >> 32) as u32, at as u32);
+        let (seen, made) = if seen == frame { (seen, made) } else { (frame, 0) };
+        if made >= COMPACT_MOST {
+            return false;
+        }
+        let next = (u64::from(seen) << 32) | u64::from(made + 1);
+        if COMPACTED_AT.compare_exchange_weak(at, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+    }
+}
+
+/// Compacts the rehydrated static bottom levels whose sizes the card has written, on this
+/// list before its builds (so this list's instance tables and top levels name the tighter
+/// ranges): each into a range of its own, as D3D12's compacting copy makes it, and the map's
+/// entry moves to it. The structure it stood in, and the new range, are held until the list
+/// has run; a top level built before keeps the range it was built with (its [`Holds`]).
+fn compact_ready(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
+    let queued = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *pending)
+    };
+    let mut left = Vec::new();
+    for ready in queued {
+        // What stands there now: only the structure that was built at that range.
+        let standing = map_read().as_ref().and_then(|m| m.get(&ready.dest)).and_then(|s| {
+            (!s.top && s.gpu == ready.gpu).then(|| {
+                (
+                    s.size,
+                    s.updatable,
+                    s.resource.clone(),
+                    s.lease.clone(),
+                    s.span.clone(),
+                    s.range.as_ref().map(OwnedRange::share),
+                    s.ranges.clone(),
+                    s.holds.clone(),
+                )
+            })
+        });
+        let Some((old_size, updatable, old_resource, old_lease, span, range, ranges, holds)) = standing else {
+            // Rebuilt (or taken out) since the size was read: it was another structure's.
+            C[C_REHYDRATE_STALE].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if !worth_compacting(old_size, ready.compacted) || !compact_token() {
+            left.push(ready);
+            continue;
+        }
+        let Some(lease) = Lease::take(ready.compacted) else {
+            C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let new = Arc::new(lease);
+        let (new_gpu, new_resource, new_size) = (new.gpu, new.resource.clone(), new.len);
+        l.noted_barrier();
+        // SAFETY: an open list; both structures live while the list holds them.
+        unsafe {
+            crate::xray_deep::resource_barrier(
+                &l.list,
+                &[uav_barrier_for(&old_resource)],
+                crate::xray_deep::BarrierSite::RtCopyUav,
+            );
+            l4.CopyRaytracingAccelerationStructure(
+                new_gpu,
+                ready.gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+            crate::xray_deep::resource_barrier(
+                &l.list,
+                &[uav_barrier_for(&new_resource)],
+                crate::xray_deep::BarrierSite::RtCopyUav,
+            );
+        }
+        // Held before the map is written: a structure rebuilt meanwhile must not leave the
+        // copy's range free while the list may still write it.
+        l.keep(&old_resource);
+        l.keep(&new_resource);
+        if let Some(old) = old_lease {
+            l.hold(Box::new(old));
+        }
+        l.hold(Box::new(new.clone()));
+        let mut m = map();
+        let m = m.get_or_insert_with(BTreeMap::new);
+        if !m.get(&ready.dest).is_some_and(|s| !s.top && s.gpu == ready.gpu) {
+            C[C_REHYDRATE_STALE].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        put(
+            m,
+            ready.dest,
+            Structure {
+                resource: new_resource,
+                gpu: new_gpu,
+                size: new_size,
+                lease: Some(new),
+                span,
+                top: false,
+                updatable,
+                holds,
+                range,
+                ranges,
+                // (the destination of a compacting copy is not compactable again)
+                compactable: false,
+                compacted: None,
+                updated: None,
+            },
+        );
+        C[C_REHYDRATE_COMPACTED].fetch_add(1, Ordering::Relaxed);
+        C[C_REHYDRATE_SAVED_BYTES].fetch_add(old_size.saturating_sub(new_size), Ordering::Relaxed);
+    }
+    if !left.is_empty() {
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
+    }
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -5005,6 +5285,16 @@ pub(crate) fn report(frames: f64) {
         lp(L_NO_GEOMETRY),
         lp(L_UNREADABLE),
         lp(L_TAKEN),
+    );
+    tracing::debug!(
+        "  host ray tracing: streamed static structures compacted per frame {:.2} ({} since the start), the card's \
+         memory they gave back {:.1} MB, candidates whose structure had been rebuilt or taken out {}, waiting for a \
+         list {} (LARP_OPT_RT_REHYDRATE_COMPACT)",
+        per(C_REHYDRATE_COMPACTED),
+        c[C_REHYDRATE_COMPACTED],
+        c[C_REHYDRATE_SAVED_BYTES] as f64 / (1 << 20) as f64,
+        per(C_REHYDRATE_STALE),
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
