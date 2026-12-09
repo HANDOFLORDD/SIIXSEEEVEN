@@ -905,21 +905,25 @@ impl Module {
             for (pos, &i) in self.blocks[b].body.iter().enumerate() {
                 def_block[i as usize] = b;
                 def_pos[i as usize] = pos + 1;
-                block_def[b].insert(i);
                 let mut operands = Vec::new();
                 for_each_operand(&self.insts[i as usize].op, |v| operands.push(v));
                 for v in operands {
                     if let V::Inst(u) = v {
                         uses[u as usize].push(ConeUse::Body { block: b, pos, user: i });
-                        block_use[b].insert(u);
+                        if !block_def[b].contains(&u) {
+                            block_use[b].insert(u);
+                        }
                     }
                 }
+                block_def[b].insert(i);
             }
             // (A branch's condition is read where the block ends: no sinking
             // may move it, so its reads are never rewritten.)
             if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
                 uses[u as usize].push(ConeUse::Body { block: b, pos: usize::MAX, user: u32::MAX });
-                block_use[b].insert(u);
+                if !block_def[b].contains(&u) {
+                    block_use[b].insert(u);
+                }
             }
         }
         let mut facts = Cones {
@@ -1251,11 +1255,19 @@ impl Module {
                 return None;
             }
         }
+        // Sort the cone into strict SSA topological order (operands before
+        // consumers, immune to diamond DAGs) by (def_block RPO, def_pos).
+        let mut nodes = cone;
+        nodes.sort_unstable_by_key(|&n| {
+            let db = facts.def_block[n as usize];
+            (facts.number[db], facts.def_pos[n as usize])
+        });
         // A value retires when every read it has is either a clone's (its
-        // consumer retires) or one the clone dominates and answers.
+        // consumer retires) or one the clone dominates and answers. Iterate
+        // consumers before operands (reverse topological order).
         let mut retired: Vec<u32> = Vec::new();
         let mut retires: HashMap<u32, bool> = HashMap::new();
-        for &n in &cone {
+        for &n in nodes.iter().rev() {
             let ok = facts.uses[n as usize].iter().all(|u| match *u {
                 ConeUse::Phi => false,
                 ConeUse::Body { block, pos: p, user } => {
@@ -1276,8 +1288,11 @@ impl Module {
         if retired.is_empty() {
             return None;
         }
+        // Only retired nodes that were actually LIVE across the stall reduce
+        // register pressure at the stall!
         let retired_slots: u32 = retired
             .iter()
+            .filter(|n| live.contains(n))
             .map(|&n| self.slot_weight(self.insts[n as usize].ty))
             .sum();
         external.sort_unstable();
@@ -1290,8 +1305,6 @@ impl Module {
         if added_slots >= retired_slots {
             return None;
         }
-        let mut nodes = cone;
-        nodes.reverse();
         Some(ConePlan {
             ins,
             stall: (ins == b).then_some(stall),
@@ -8116,8 +8129,10 @@ mod cone_sinking_tests {
     }
 
     /// `x = load; u = lshr(x, 8); r = and(u, 0xFF); s = load; sum = r + s;
-    /// store(sum)`: the two-op unpack cone (`retired = 2`) reads one value
-    /// from outside it (`added = 1`) and is live across the second load.
+    /// store(sum, x)`: `x` is ALREADY live across `s` (e.g. packed G-buffer
+    /// word needed again after the second load), so sinking the two-op unpack
+    /// cone retires `r` (`retired = 1`) while adding `0` new live inputs across
+    /// the stall (`added = 0`, strictly net-reducing!).
     fn unpack_across_a_load() -> Module {
         let mut k = kit();
         let b = k.b;
@@ -8127,7 +8142,7 @@ mod cone_sinking_tests {
         let r = k.m.bin(b, Bin::And, u, mask);
         let s = k.m.call(b, k.reads, vec![one, z]);
         let sum = k.m.bin(b, Bin::Add, r, s);
-        k.m.call(b, k.writes, vec![sum, sum]);
+        k.m.call(b, k.writes, vec![sum, x]);
         k.m.terminate(b, Term::Ret);
         k.m
     }
@@ -8241,7 +8256,7 @@ mod cone_sinking_tests {
         k.m.terminate(b0, Term::Br(b1));
         let p = k.m.call(b1, proceed, vec![]);
         k.m.terminate(b1, Term::CondBr(p, b1, b2));
-        k.m.call(b2, k.writes, vec![r, r]);
+        k.m.call(b2, k.writes, vec![r, x]);
         k.m.terminate(b2, Term::Ret);
         let _on = Guard::set(true, 1);
         k.m.optimise(DEAD);
@@ -8258,5 +8273,41 @@ mod cone_sinking_tests {
         assert_eq!(ands.len(), 1, "the unpack stands in the hit block: {:?}", k.m.blocks[b2].body);
         assert_eq!(count(&k.m, is_and), 1);
         assert_eq!(count(&k.m, is_shr), 1);
+    }
+
+    #[test]
+    fn cone_sinking_diamond_dag_preserves_ssa_order() {
+        // Diamond cone: `a = x >> 8`, `b = a + x`, `r = a ^ b` (root reads both `a` and `b`,
+        // while `b` also reads `a`). BFS + reverse would place `b` before `a` (invalid SSA);
+        // RPO/def_pos sort must keep `a` strictly before `b` and `b` before `r`.
+        let mut k = kit();
+        let b = k.b;
+        let (z, one, eight) = (k.m.i32(0), k.m.i32(1), k.m.i32(8));
+        let x = k.m.call(b, k.reads, vec![z, z]);
+        let a = k.m.bin(b, Bin::LShr, x, eight);
+        let bval = k.m.bin(b, Bin::Add, a, x);
+        let r = k.m.bin(b, Bin::Xor, a, bval);
+        let s = k.m.call(b, k.reads, vec![one, z]);
+        let out = k.m.bin(b, Bin::Add, r, s);
+        k.m.call(b, k.writes, vec![out, x]);
+        k.m.terminate(b, Term::Ret);
+        let _on = Guard::set(true, 1);
+        k.m.optimise(DEAD);
+        // Verify EVERY instruction in block 0 reads only operands defined strictly earlier!
+        let mut seen = HashSet::new();
+        for &id in &k.m.blocks[0].body {
+            let mut bad = false;
+            for_each_operand(&k.m.insts[id as usize].op, |v| {
+                if let V::Inst(u) = v && !seen.contains(&u) {
+                    bad = true;
+                }
+            });
+            assert!(!bad, "SSA dominance violated at inst {id} in {:?}", k.m.blocks[0].body);
+            seen.insert(id);
+        }
+        let loads = places(&k.m, 0, |m, i| is_call(m, i, "dx.op.bufferLoad.i32"));
+        let xors = places(&k.m, 0, |m, i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Xor, ..)));
+        assert_eq!(xors.len(), 1);
+        assert!(xors[0] > loads[1], "diamond cone sank past load: {:?}", k.m.blocks[0].body);
     }
 }
