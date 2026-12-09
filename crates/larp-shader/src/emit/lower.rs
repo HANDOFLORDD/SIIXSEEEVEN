@@ -2694,6 +2694,50 @@ fn uniform_datapath() -> bool {
     host_is_nvidia() && super::opt_v3_bit(super::OPT_V3_UNIFORM_DATAPATH)
 }
 
+/// `LARP_SHADER_OPT_V3_MASK`'s `0x800` on an NVIDIA host: whether the `4 B`
+/// `halves` LDS dword (and the entry barrier and atomic that count the console
+/// threads with it, [`Lower::wave_base`]) may be left out where the number it
+/// holds is zero for the whole dispatch ([`need_halves_counter`]).
+fn elide_tier_b_halves() -> bool {
+    host_is_nvidia() && super::opt_v3_bit(super::OPT_V3_ELIDE_TIER_B_HALVES)
+}
+
+/// Whether a console wave64 program lowered into host waves of 32 (`wave`)
+/// needs the LDS dword its waves count the console threads with
+/// ([`Lower::wave_base`]).
+///
+/// It is not needed — `console_thread` computes the same number from
+/// `flattenedThreadIdInGroup` — where that number is fixed by the group's own
+/// shape: one host wave holds the whole group (`group <= 32`, so its first
+/// thread is the group's first), or a 1D group whose LDS is empty holds each
+/// host wave's 32 thread ids consecutively (`flattenedThreadIdInGroup` is the
+/// console thread already). Groups of 2 or 3 dimensions (NVIDIA's 8x8 quads
+/// hand a wave threads that are not consecutive), cross-half programs (their
+/// dwords follow this one), and any guest LDS keep the counter.
+fn need_halves_counter(
+    wave: u32,
+    native_wave64: bool,
+    threads: [u32; 3],
+    lds_dwords: u32,
+    has_exchange: bool,
+) -> bool {
+    if !(wave == 32 && native_wave64) {
+        return false;
+    }
+    if elide_tier_b_halves() {
+        let group = threads[0]
+            .saturating_mul(threads[1])
+            .saturating_mul(threads[2]);
+        if group <= 32 {
+            return false;
+        }
+        if !has_exchange && threads[1] == 1 && threads[2] == 1 && lds_dwords == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3324,7 +3368,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if wave == 32 && x.native.wave64 {
+            if need_halves_counter(wave, x.native.wave64, cs.threads, s.lds_dwords, exchange.is_some()) {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -16783,6 +16827,16 @@ mod int_image_load_tests {
     /// [`lower_cs_with`] for a console program of waves of 32 (`wave64`
     /// false) or 64 lanes: the shader's own instructions and its lowering.
     fn lower_cs_wave(load: Option<[u32; 2]>, body: &[u32], wave64: bool) -> (crate::emit::shader::Shader, super::Lowered) {
+        lower_cs_threads(load, body, wave64, [1, 1, 1])
+    }
+
+    /// [`lower_cs_wave`] for a group of `threads`.
+    fn lower_cs_threads(
+        load: Option<[u32; 2]>,
+        body: &[u32],
+        wave64: bool,
+        threads: [u32; 3],
+    ) -> (crate::emit::shader::Shader, super::Lowered) {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16855,7 +16909,7 @@ mod int_image_load_tests {
             ],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
-                threads: [1, 1, 1],
+                threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -17635,6 +17689,84 @@ mod int_image_load_tests {
             wave_first_reads(&sbuffer_program(true, false).1),
             "deterministic"
         );
+    }
+
+    /// DS `ds_swizzle_b32 vdst, addr offset:off` (op 0x35): an intra-half wave
+    /// op that touches no LDS.
+    const fn ds_swizzle(vdst: u8, addr: u8, offset: u32) -> [u32; 2] {
+        [
+            0x36 << 26 | 0x35 << 18 | (offset & 0xFFFF),
+            (vdst as u32) << 24 | addr as u32,
+        ]
+    }
+
+    /// A wave64 console compute program of `threads` whose work is one
+    /// intra-half `ds_swizzle_b32` (no LDS at all), stored to the UAV, lowered
+    /// for `nvidia` with the third optimizer `v3`.
+    fn tier_b_program(
+        threads: [u32; 3],
+        nvidia: bool,
+        v3: bool,
+    ) -> (crate::emit::shader::Shader, Vec<String>) {
+        let mut body = ds_swizzle(2, 1, 0x80E4).to_vec();
+        body.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        super::TEST_HOST_NVIDIA.set(Some(nvidia));
+        super::TEST_HOST_WAVE32.set(Some(nvidia));
+        let _g = OptGuard::set_switches(false, 0, v3);
+        let out = crate::emit::shader::recording(|| {
+            lower_cs_threads(Some(image_load_2d(5, 1, 16, 1)), &body, true, threads)
+        });
+        drop(_g);
+        super::TEST_HOST_NVIDIA.set(None);
+        super::TEST_HOST_WAVE32.set(None);
+        (out.0 .0, out.1)
+    }
+
+    /// Cycle 19.3c (`OPT_V3_ELIDE_TIER_B_HALVES`, `0x800`): a 1D `[64, 1, 1]`
+    /// wave64 program whose LDS is empty needs no console-thread counter, so
+    /// the `4 B` slot, its entry zero store and `GroupMemoryBarrierWithGroupSync`
+    /// and its atomic add all go — GA104 keeps its full `128 KiB` L1/Tex.
+    #[test]
+    fn tier_b_1d_zero_lds_elides_halves_and_entry_barrier_on_nvidia() {
+        let (plain, plain_ops) = tier_b_program([64, 1, 1], true, false);
+        assert_eq!(plain.lds_dwords, 1, "0x1FF keeps the counter: {plain_ops:?}");
+        assert!(plain_ops.iter().any(|o| o == "barrier"), "{plain_ops:?}");
+
+        let (elided, elided_ops) = tier_b_program([64, 1, 1], true, true);
+        assert_eq!(elided.lds_dwords, 0, "no LDS dwords, no carveout: {elided_ops:?}");
+        assert!(!elided_ops.iter().any(|o| o == "barrier"), "{elided_ops:?}");
+    }
+
+    /// ... while a 2D group (NVIDIA hands its waves 8x8 threads that are not
+    /// consecutive), a cross-half program (whose dwords follow the counter) and
+    /// any guest LDS keep it.
+    #[test]
+    fn tier_b_2d_group_and_cross_half_always_keep_halves() {
+        let (kept, ops) = tier_b_program([8, 8, 1], true, true);
+        assert_eq!(kept.lds_dwords, 1, "a 2D group keeps the counter: {ops:?}");
+        assert!(ops.iter().any(|o| o == "barrier"), "{ops:?}");
+
+        super::TEST_HOST_NVIDIA.set(Some(true));
+        let _g = OptGuard::set_switches(false, 0, true);
+        assert!(super::need_halves_counter(32, true, [64, 1, 1], 0, true), "cross-half");
+        assert!(super::need_halves_counter(32, true, [64, 1, 1], 4, false), "guest LDS");
+        assert!(super::need_halves_counter(32, true, [8, 8, 1], 0, false), "2D");
+        assert!(!super::need_halves_counter(32, true, [64, 1, 1], 0, false), "Tier-B 1D");
+        assert!(!super::need_halves_counter(32, true, [32, 1, 1], 0, false), "one wave");
+        assert!(!super::need_halves_counter(64, true, [32, 1, 1], 0, false), "a host wave of 64 counts its own threads");
+        assert!(!super::need_halves_counter(32, false, [64, 1, 1], 0, false), "not a wave64 console program");
+        drop(_g);
+        super::TEST_HOST_NVIDIA.set(None);
+    }
+
+    /// A single Wave32 group needs no counter either: its one host wave holds
+    /// the group's own threads.
+    #[test]
+    fn single_wave_32_group_elides_halves() {
+        let (on, ops) = tier_b_program([32, 1, 1], true, true);
+        assert_eq!(on.lds_dwords, 0, "{ops:?}");
+        let (off, _) = tier_b_program([32, 1, 1], true, false);
+        assert_eq!(off.lds_dwords, 1, "0x1FF keeps it");
     }
 }
 
