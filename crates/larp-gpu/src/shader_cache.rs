@@ -80,6 +80,9 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // The Ampere fast-shader pass (`LARP_FAST_SHADER`), bitmask for bitmask: a
         // run with it on must never be served the strict translations of a run with
         // it off (or of another bitmask).
