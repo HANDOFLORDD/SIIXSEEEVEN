@@ -2624,7 +2624,6 @@ thread_local! {
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };}
 
-/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
