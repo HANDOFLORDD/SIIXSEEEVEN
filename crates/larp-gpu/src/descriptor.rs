@@ -397,6 +397,20 @@ impl RtvRecord {
         self.host_desc(TEXTURE_2D)
     }
 
+    /// The resource and the description words that identify the view: two
+    /// records with the same key bind the same view on the host, whatever
+    /// descriptor slot the title named it through.
+    pub(crate) fn view_key(&self) -> (usize, u32, [u32; 6]) {
+        (self.resource as usize, self.described, self.desc)
+    }
+
+    /// A record for tests: `resource` and description words, as a recorded
+    /// view holds them.
+    #[cfg(test)]
+    pub(crate) fn for_test(resource: usize, described: u32, desc: [u32; 6]) -> Self {
+        Self { tag: RTV_TAG, described, resource: resource as This, desc }
+    }
+
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
     /// the title's format, which the host needs spelled out.

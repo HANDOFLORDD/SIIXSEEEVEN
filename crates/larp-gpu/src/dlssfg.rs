@@ -2691,34 +2691,46 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
+            // The kept picture, the pictures the generation writes and the
+            // colour without the interface all go to the states the generation
+            // reads them in with no command between: one batched call.
+            let mut preparing: Vec<_> = Vec::with_capacity(4);
+            preparing.push(transition(
                 &pictures.kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
+            ));
+            if feature.is_some() {
                 // (FSR's generation makes one picture. On the async path the
                 // compute list makes it, and is the only writer; the rest are
                 // left for it in the states the generation reads them in.)
-                let to_write: Vec<_> = if async_fsr {
-                    vec![transition(&pictures.generated[0], PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]
+                if async_fsr {
+                    preparing.push(transition(
+                        &pictures.generated[0],
+                        PICTURE_REST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
                 } else {
-                    pictures
-                        .generated
-                        .iter()
-                        .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                        .collect()
-                };
-                list.ResourceBarrier(&to_write);
+                    preparing.extend(
+                        pictures
+                            .generated
+                            .iter()
+                            .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)),
+                    );
+                }
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    preparing.push(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    ));
                 }
+            }
+            list.ResourceBarrier(&preparing);
+            let mut after_generation: Vec<_> = Vec::new();
+            if let Some(feature) = &feature {
                 prepared = async_fsr;
                 if async_fsr {
                     // The generation runs on the compute queue, this list's
@@ -2810,18 +2822,21 @@ pub(crate) fn present(
                             failure = context.generate(list, &frame).err();
                         }
                     }
-                    let to_show: Vec<_> = pictures
-                        .generated
-                        .iter()
-                        .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                        .collect();
-                    list.ResourceBarrier(&to_show);
+                    // The generated pictures, the colour without the interface
+                    // and the kept picture are put back with no command between:
+                    // one batched call after the generation.
+                    after_generation.extend(
+                        pictures
+                            .generated
+                            .iter()
+                            .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)),
+                    );
                     if let Some(hudless) = &hudless {
-                        list.ResourceBarrier(&[transition(
+                        after_generation.push(transition(
                             hudless,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
+                        ));
                     }
                 }
             }
@@ -2831,11 +2846,14 @@ pub(crate) fn present(
             // restores the kept picture here even if `make_feature` failed, so
             // a refused generation never leaves it in the shader-read state.)
             if !async_fsr {
-                list.ResourceBarrier(&[transition(
+                after_generation.push(transition(
                     &pictures.kept,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     PICTURE_REST,
-                )]);
+                ));
+            }
+            if !after_generation.is_empty() {
+                list.ResourceBarrier(&after_generation);
             }
         }
     });

@@ -13292,12 +13292,15 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first: the
-            // one buffer this copy reads, named.
-            self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
+            // The read-to-copy transition (when the buffer was readable) and
+            // the source's shader-write-to-read barrier have no command between
+            // them: sent as one call, never reordered across the copy below.
+            let transitions = [
+                transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                uav_barrier_for(&shadow.buffer),
+            ];
+            let leading = if *readable { &transitions[..] } else { &transitions[1..] };
+            self.list.ResourceBarrier(leading);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;

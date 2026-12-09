@@ -394,6 +394,10 @@ pub(crate) struct State {
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
+    /// Whether this host list currently has the resolved `target_views`
+    /// bound through `OMSetRenderTargets`, so an identical `set_targets` can
+    /// skip re-emitting them (`LARP_OPT_DEDUP_TARGETS`).
+    targets_bound_on_host: bool,
     /// The views those handles named when the title set the targets: what
     /// the host list is given when the targets are set on it again
     /// ([`State::set_again`]), whatever the title wrote into the
@@ -1902,6 +1906,102 @@ mod joined_in_place_tests {
     }
 }
 
+#[cfg(test)]
+mod target_dedup_tests {
+    use super::{State, should_skip_targets};
+    use crate::descriptor::RtvRecord;
+
+    fn record(resource: usize, described: u32, desc: [u32; 6]) -> RtvRecord {
+        RtvRecord::for_test(resource, described, desc)
+    }
+
+    #[test]
+    fn identical_resolved_targets_skip_a_rebind() {
+        let a = record(0x1000, 1, [4, 0, 0, 0, 28, 0]);
+        let b = record(0x2000, 1, [4, 0, 0, 0, 28, 0]);
+        assert!(should_skip_targets(true, true, &[a, b], &[a, b], None, None));
+        let depth = record(0x3000, 1, [3, 0, 0, 0, 28, 0]);
+        assert!(should_skip_targets(true, true, &[a], &[a], Some(depth), Some(depth)));
+    }
+
+    #[test]
+    fn a_modified_descriptor_at_the_same_handle_forces_a_rebind() {
+        // Same resource and handle, different description words: not skipped.
+        let before = record(0x1000, 1, [4, 0, 0, 0, 28, 0]);
+        let after = record(0x1000, 1, [4, 0, 0, 0, 28, 1]);
+        assert!(!should_skip_targets(true, true, &[before], &[after], None, None));
+        let depth_before = record(0x3000, 1, [3, 0, 0, 0, 28, 0]);
+        let depth_after = record(0x3000, 1, [3, 0, 0, 0, 28, 1]);
+        assert!(!should_skip_targets(
+            true,
+            true,
+            &[before],
+            &[before],
+            Some(depth_before),
+            Some(depth_after)
+        ));
+    }
+
+    #[test]
+    fn invalidating_the_bound_flag_forces_a_rebind() {
+        let a = record(0x1000, 1, [4, 0, 0, 0, 28, 0]);
+        // `set_again`/`after_foreign`/`replay` drop the flag before re-emitting.
+        assert!(!should_skip_targets(false, true, &[a], &[a], None, None));
+        // Not yet set: the first bind always emits.
+        assert!(!should_skip_targets(true, false, &[a], &[a], None, None));
+        // `clear` really drops it.
+        let mut state = State::default();
+        state.targets_bound_on_host = true;
+        state.clear();
+        assert!(!state.targets_bound_on_host, "clear must forget the bound targets");
+    }
+}
+
+/// Whether identical resolved render targets are not re-emitted on the host
+/// (`LARP_OPT_DEDUP_TARGETS`; on unless `0`/`false`/`off`/`no`).
+fn dedup_targets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPT_DEDUP_TARGETS").ok().is_none_or(|v| {
+            let v = v.trim();
+            !(v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no"))
+        });
+        tracing::info!(
+            on,
+            "render targets: identical resolved targets are not re-emitted (LARP_OPT_DEDUP_TARGETS)"
+        );
+        on
+    })
+}
+
+/// Whether `new` names exactly the views already bound on this host list, so
+/// `OMSetRenderTargets` and the host views made for it can be skipped. The
+/// comparison is over resolved `(resource, description)` values, never the
+/// title's raw descriptor handles: an in-place descriptor overwrite at the
+/// same handle must force a rebind.
+fn should_skip_targets(
+    bound_on_host: bool,
+    targets_set: bool,
+    have: &[crate::descriptor::RtvRecord],
+    new: &[crate::descriptor::RtvRecord],
+    have_depth: Option<crate::descriptor::RtvRecord>,
+    new_depth: Option<crate::descriptor::RtvRecord>,
+) -> bool {
+    dedup_targets_enabled()
+        && bound_on_host
+        && targets_set
+        && have.len() == new.len()
+        && have.iter().zip(new).all(|(a, b)| a.view_key() == b.view_key())
+        && match (have_depth, new_depth) {
+            (Some(a), Some(b)) => a.view_key() == b.view_key(),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
 fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // The first that ends past `start`: they are apart, so in order by
@@ -2316,6 +2416,7 @@ impl State {
             target_handles,
             depth_handle,
             targets_set,
+            targets_bound_on_host,
             target_views,
             depth_view,
             viewports,
@@ -2377,6 +2478,7 @@ impl State {
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
+        *targets_bound_on_host = false;
         target_views.reuse();
         *depth_view = None;
         viewports.reuse();
@@ -2771,24 +2873,42 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
-        self.target_views.clear();
+        let mut new_views: Vec<crate::descriptor::RtvRecord> = Vec::with_capacity(handles.len());
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+                Some(record) => new_views.push(record),
                 None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
-        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+        let new_depth = crate::descriptor::dsv_record(depth);
+        // Whether the title's handles name exactly the views already bound on
+        // this list. Resolved `(resource, description)` values are compared,
+        // never the raw handles: an in-place descriptor overwrite at the same
+        // handle resolves to a different view and so is never skipped.
+        let unchanged = should_skip_targets(
+            self.targets_bound_on_host,
+            self.targets_set,
+            &self.target_views,
+            &new_views,
+            self.depth_view,
+            new_depth,
+        );
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        if new_depth.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
+        if unchanged {
+            return;
+        }
+        self.target_views.clear();
+        self.target_views.extend_from_slice(&new_views);
+        self.depth_view = new_depth;
         self.targets_viewed(list);
     }
 
@@ -2846,6 +2966,9 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+        // The list now has exactly these views bound: an identical
+        // `set_targets` can skip re-emitting them (`should_skip_targets`).
+        self.targets_bound_on_host = true;
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -2981,6 +3104,9 @@ impl State {
 
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
+        // A new list, or one foreign work recorded into, has nothing of ours
+        // bound: re-emit the targets below rather than let `set_targets` skip.
+        self.targets_bound_on_host = false;
         // The new list has no shading rate set, and what foreign work left
         // is not known: the next bind that names a program sets its rate.
         self.host_vrs_rate = None;
