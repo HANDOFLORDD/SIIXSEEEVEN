@@ -1310,12 +1310,12 @@ impl Module {
                     continue;
                 };
                 let ty = self.insts[id as usize].ty;
-                // A flagged multiply (nuw nsw) keeps its flags: the shifts and the
-                // add are exact wherever it was.
-                let flags = self.insts[id as usize].flags;
+                // Drop nuw/nsw on synthesized shifts and adds: mul nsw 1, 0x8000_0000 is
+                // well-defined (i32::MIN), whereas shl nsw 1, 31 is poison in LLVM 3.7/DXIL.
                 if c.is_power_of_two() && (1..=31).contains(&c.trailing_zeros()) {
                     let shift = self.i32(c.trailing_zeros());
                     self.insts[id as usize].op = Op::Bin(Bin::Shl, x, shift);
+                    self.insts[id as usize].flags = 0;
                     new_body.push(id);
                     changed = true;
                     continue;
@@ -1328,12 +1328,13 @@ impl Module {
                     self.insts.push(Inst {
                         ty,
                         op: Op::Bin(Bin::Shl, x, hi_k),
-                        flags,
+                        flags: 0,
                     });
                     new_body.push(high);
                     if lo == 0 {
                         // `x * (2^hi + 1)` = `(x << hi) + x`.
                         self.insts[id as usize].op = Op::Bin(Bin::Add, V::Inst(high), x);
+                        self.insts[id as usize].flags = 0;
                     } else {
                         // `x * (2^hi + 2^lo)` = `(x << hi) + (x << lo)`: two shifts in
                         // parallel, one add (latency 2).
@@ -1342,10 +1343,11 @@ impl Module {
                         self.insts.push(Inst {
                             ty,
                             op: Op::Bin(Bin::Shl, x, lo_k),
-                            flags,
+                            flags: 0,
                         });
                         new_body.push(low);
                         self.insts[id as usize].op = Op::Bin(Bin::Add, V::Inst(high), V::Inst(low));
+                        self.insts[id as usize].flags = 0;
                     }
                     new_body.push(id);
                     changed = true;
