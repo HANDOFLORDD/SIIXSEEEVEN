@@ -8148,6 +8148,7 @@ impl Host {
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let budget_ms = crate::mips::time_budget_ms();
+        let backlog_cap = crate::mips::max_backlog_bytes();
         let presented = crate::queue::presented();
         // Unbounded: the wall clock is off, the title is still entering the
         // world (the spawn-in textures and car meshes must not be held back),
@@ -8159,14 +8160,17 @@ impl Host {
         let remaining_us = if unbounded { u64::MAX } else { crate::mips::remaining_us(presented, budget_ms) };
         let first = if unbounded {
             crate::mips::take_budgeted(crate::mips::budget())
-        } else if remaining_us == 0 {
-            // The frame's wall clock is spent already: only the instant binds
-            // (a show with no bytes) go this time; the next frame begins with
-            // a whole budget.
+        } else if remaining_us == 0
+            && !crate::mips::backlog_exceeded(crate::mips::pending_upload_bytes(), backlog_cap)
+        {
+            // The frame's wall clock is spent already and staging backlog is
+            // healthy: only the instant binds (a show with no bytes) go this
+            // time; the next frame begins with a whole budget.
             crate::mips::take_shows_only()
         } else {
-            // A frame's first change always goes whole: one larger than the
-            // budget takes a frame of its own rather than never.
+            // A frame's first change always goes whole, and an over-backlog
+            // queue bypasses the per-frame time cap until it drops back below
+            // `LARP_MIP_MAX_BACKLOG_MB`.
             crate::mips::take_one_change().unwrap_or_default()
         };
         if first.is_empty() {
@@ -8284,7 +8288,7 @@ impl Host {
                         // before the run's copies, in one call.
                         for op in &ops[start..end] {
                             match op {
-                                Op::Upload { into, buffer, copies, arena } => {
+                                Op::Upload { into, buffer, copies, arena, .. } => {
                                     if let Some(arena) = arena {
                                         self.arenas.push(*arena);
                                     } else {
@@ -8339,7 +8343,7 @@ impl Host {
                     let mut barriers = Vec::new();
                     for op in ops {
                         match op {
-                            Op::Upload { into, buffer, copies, arena } => {
+                            Op::Upload { into, buffer, copies, arena, .. } => {
                                 if let Some(arena) = arena {
                                     self.arenas.push(*arena);
                                 } else {
@@ -8439,12 +8443,15 @@ impl Host {
                 batch.record(&list, &first);
                 if !unbounded {
                     loop {
-                        if std::time::Instant::now() < deadline {
+                        if std::time::Instant::now() < deadline
+                            || crate::mips::backlog_exceeded(crate::mips::pending_upload_bytes(), backlog_cap)
+                        {
                             let Some(ops) = crate::mips::take_one_change() else { break };
                             batch.record(&list, &ops);
                         } else {
-                            // Past the frame's wall clock: only the instant
-                            // binds (a show with no bytes) still go.
+                            // Past the frame's wall clock and backlog is under
+                            // the ceiling: only the instant binds (a show with
+                            // no bytes) still go.
                             let shows = crate::mips::take_shows_only();
                             if shows.is_empty() {
                                 break;

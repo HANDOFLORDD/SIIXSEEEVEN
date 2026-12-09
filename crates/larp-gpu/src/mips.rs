@@ -527,6 +527,11 @@ pub(crate) enum Op {
         buffer: ID3D12Resource,
         copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         arena: Option<usize>,
+        /// Exact staging bytes allocated for this upload (`total` passed to
+        /// `crate::texevents::upload_memory`), tracked in [`PENDING_UPLOAD_BYTES`]
+        /// so [`Host::mips_send`] can break out of `LARP_MIP_TIME_BUDGET_MS`
+        /// before pinned staging/streamed-texture memory balloons.
+        bytes: u64,
     },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
@@ -541,8 +546,44 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+/// Total staging bytes currently pinned inside [`OPS`] across queued
+/// [`Op::Upload`] entries. Updated strictly under [`OPS`]'s lock via
+/// [`push_ops`] and [`drain_ops`] so it never drifts.
+static PENDING_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn op_upload_bytes(op: &Op) -> u64 {
+    match op {
+        Op::Upload { bytes, .. } => *bytes,
+        Op::Copy { .. } | Op::Shows { .. } => 0,
+    }
+}
+
+fn push_ops(queue: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
+    let mut added = 0u64;
+    for op in ops {
+        added = added.saturating_add(op_upload_bytes(&op));
+        queue.push(op);
+    }
+    if added > 0 {
+        PENDING_UPLOAD_BYTES.fetch_add(added, Relaxed);
+    }
+}
+
+fn drain_ops(queue: &mut Vec<Op>, count: usize) -> Vec<Op> {
+    let drained: Vec<Op> = queue.drain(..count).collect();
+    let mut removed = 0u64;
+    for op in &drained {
+        removed = removed.saturating_add(op_upload_bytes(op));
+    }
+    if removed > 0 {
+        let _ = PENDING_UPLOAD_BYTES.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(removed)));
+    }
+    drained
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    push_ops(&mut queued, ops);
 }
 
 /// `LARP_MIPS_PRECREATE` (default `true`): whether a detile makes the host
@@ -647,6 +688,60 @@ pub(crate) fn time_budget_ms() -> u64 {
     })
 }
 
+/// Default maximum pending upload-staging backlog (MiB) before
+/// `LARP_MIP_TIME_BUDGET_MS` yields and drains down to the ceiling
+/// (`LARP_MIP_MAX_BACKLOG_MB`).
+const DEFAULT_MAX_BACKLOG_MB: u64 = 128;
+
+/// Largest `LARP_MIP_MAX_BACKLOG_MB` honoured (4 GiB).
+const MOST_MAX_BACKLOG_MB: u64 = 4096;
+
+/// Pending staging bytes (`LARP_MIP_MAX_BACKLOG_MB`, default `128` MiB) past
+/// which `Host::mips_send` temporarily bypasses `LARP_MIP_TIME_BUDGET_MS` until
+/// the backlog drops back below the ceiling. `0` / `off` / `false` / `no`
+/// disables the safety valve; empty or unreadable input keeps the default.
+fn parse_max_backlog_bytes(value: Option<&str>) -> u64 {
+    let Some(value) = value else {
+        return DEFAULT_MAX_BACKLOG_MB << 20;
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_MAX_BACKLOG_MB << 20;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<u64>() {
+            Ok(mb) => mb.min(MOST_MAX_BACKLOG_MB) << 20,
+            Err(_) => DEFAULT_MAX_BACKLOG_MB << 20,
+        },
+    }
+}
+
+/// Configured pending mip-upload staging ceiling in bytes
+/// (`LARP_MIP_MAX_BACKLOG_MB`, default `128` MiB; `0`: disabled).
+pub(crate) fn max_backlog_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_max_backlog_bytes(std::env::var("LARP_MIP_MAX_BACKLOG_MB").ok().as_deref());
+        tracing::info!(
+            mb = bytes >> 20,
+            "mips: max pending upload staging backlog before bypassing time budget (LARP_MIP_MAX_BACKLOG_MB, 0: disabled)"
+        );
+        bytes
+    })
+}
+
+/// Current staging bytes pinned in the pending mip-upload queue.
+pub(crate) fn pending_upload_bytes() -> u64 {
+    PENDING_UPLOAD_BYTES.load(Relaxed)
+}
+
+/// Whether `pending_bytes` exceeds the configured safety-valve ceiling
+/// (`cap_bytes == 0` disables the valve).
+pub(crate) fn backlog_exceeded(pending_bytes: u64, cap_bytes: u64) -> bool {
+    cap_bytes > 0 && pending_bytes > cap_bytes
+}
+
 /// Whether a submission drains every change with no wall-clock bound: the
 /// switch is off (`time_budget_ms == 0`), the world is still being entered
 /// ([`WARMUP_PRESENTS`]), or the byte budget was asked for by name.
@@ -709,7 +804,7 @@ pub(crate) fn take_one_change() -> Option<Vec<Op>> {
     if count == 0 {
         return None;
     }
-    Some(queue.drain(..count).collect())
+    Some(drain_ops(&mut queue, count))
 }
 
 /// The queue's leading changes that are a show alone (a kept texture bound at
@@ -720,7 +815,7 @@ pub(crate) fn take_shows_only() -> Vec<Op> {
     let costs: Vec<(u64, bool)> =
         queue.iter().map(|op| (0, matches!(op, Op::Shows { .. }))).collect();
     let count = leading_shows(&costs);
-    queue.drain(..count).collect()
+    drain_ops(&mut queue, count)
 }
 
 /// `LARP_BATCH_MIP_BARRIERS` (default on, `0`/`off`/`false`/`no` disables):
@@ -861,7 +956,7 @@ pub(crate) fn take_budgeted(max_bytes: u64) -> Vec<Op> {
         return Vec::new();
     }
     TAKEN.fetch_add(bytes, Relaxed);
-    queue.drain(..count).collect()
+    drain_ops(&mut queue, count)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1713,7 +1808,7 @@ fn detile(
         if mips_precreate() {
             let _ = hosted.texture(crate::texevents::Maker::Thread);
         }
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, arena });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, arena, bytes: total });
         d.base = data.wrapping_sub(at as usize).cast_const();
     } else {
         crate::texevents::cancel_upload(arena);
@@ -1862,7 +1957,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    push_ops(&mut queued, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2375,7 +2470,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            push_ops(&mut queued, ops);
         }
         handle
     });
@@ -3171,8 +3266,9 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        WARMUP_PRESENTS, add_frame_us, drains_everything, first_change, leading_shows, mip_barrier_runs,
-        parse_batch_mip_barriers, parse_budget, parse_mips_precreate, parse_time_budget_ms, remake_slots,
+        DEFAULT_MAX_BACKLOG_MB, WARMUP_PRESENTS, add_frame_us, backlog_exceeded, drains_everything,
+        first_change, leading_shows, mip_barrier_runs, parse_batch_mip_barriers, parse_budget,
+        parse_max_backlog_bytes, parse_mips_precreate, parse_time_budget_ms, remake_slots,
         remaining_us, within,
     };
 
@@ -3291,6 +3387,28 @@ mod budget_tests {
         }
         // (past a second the bound is no bound worth having)
         assert_eq!(parse_time_budget_ms(Some("99999")), 1000);
+    }
+
+    /// `LARP_MIP_MAX_BACKLOG_MB`: defaults to 128 MiB so `LARP_MIP_TIME_BUDGET_MS`
+    /// never lets pending staging buffers balloon to OOM; `0`/`off` disables it.
+    #[test]
+    fn max_backlog_mb_parses_defaults_and_bounds() {
+        let def = DEFAULT_MAX_BACKLOG_MB << 20;
+        assert_eq!(parse_max_backlog_bytes(None), def);
+        assert_eq!(parse_max_backlog_bytes(Some("")), def);
+        assert_eq!(parse_max_backlog_bytes(Some("   ")), def);
+        for off in ["0", "off", "OFF", "false", "no", " Off "] {
+            assert_eq!(parse_max_backlog_bytes(Some(off)), 0, "{off:?} disables the backlog valve");
+        }
+        assert_eq!(parse_max_backlog_bytes(Some("64")), 64 << 20);
+        assert_eq!(parse_max_backlog_bytes(Some(" 256 ")), 256 << 20);
+        assert_eq!(parse_max_backlog_bytes(Some("999999")), 4096 << 20);
+        for bad in ["lots", "-12", "1.5", "0x80"] {
+            assert_eq!(parse_max_backlog_bytes(Some(bad)), def, "{bad:?} falls back to default");
+        }
+        assert!(!backlog_exceeded(def, def), "at ceiling stays within budget");
+        assert!(backlog_exceeded(def + 1, def), "past ceiling triggers drain");
+        assert!(!backlog_exceeded(u64::MAX, 0), "0 disables the valve");
     }
 
     /// The world's entry is never throttled, and neither is a run that asked
