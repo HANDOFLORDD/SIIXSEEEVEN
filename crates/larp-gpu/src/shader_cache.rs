@@ -117,6 +117,7 @@ fn build_hash(fast_bits: u32) -> [u8; 32] {
             &mut hash,
             larp_shader::emit::opt_v3(),
             larp_shader::emit::opt_v3_mask(),
+            larp_shader::emit::sink_pressure_threshold(),
         );
         // And the clean-up's structural passes that each have their own
         // opt-out (`LARP_SHADER_ELIDE_SELECTS`, `LARP_SHADER_SPLIT_I64_CMP`,
@@ -177,10 +178,17 @@ fn hash_fast_legacy_mode(hash: &mut blake3::Hasher, mode: u8) {
 /// (`LARP_SHADER_OPT_V3`): nothing at all with it off, so a run that boots
 /// without it keeps the exact key it had before it existed (and its warm cache
 /// stays valid); its mask with it on, so every mask has its own translations.
-fn hash_opt_v3(hash: &mut blake3::Hasher, on: bool, mask: u32) {
+/// The cone sinking's pressure threshold (`LARP_SHADER_SINK_PRESSURE`) is keyed
+/// only by the masks that run it (`0x200` and up): `0x1FF` writes exactly the
+/// bytes `19.2` wrote.
+fn hash_opt_v3(hash: &mut blake3::Hasher, on: bool, mask: u32, sink_pressure: u32) {
     if on {
         hash.update(b"shader-opt-v3");
         hash.update(&mask.to_le_bytes());
+        if larp_shader::emit::opt_v3_sinks_cones(mask) {
+            hash.update(b"sink-pressure");
+            hash.update(&sink_pressure.to_le_bytes());
+        }
     }
 }
 
@@ -617,15 +625,15 @@ mod fast_shader_tests {
     #[test]
     fn the_third_optimizer_is_out_of_the_key_until_it_is_on() {
         let mut off = blake3::Hasher::new();
-        hash_opt_v3(&mut off, false, 0x0F);
+        hash_opt_v3(&mut off, false, 0x0F, 80);
         assert_eq!(off.finalize(), blake3::hash(b""), "off adds nothing at all");
 
         let mut on = blake3::Hasher::new();
-        hash_opt_v3(&mut on, true, 0x0F);
+        hash_opt_v3(&mut on, true, 0x0F, 80);
         assert_ne!(on.finalize(), blake3::hash(b""), "on is part of the key");
 
         let mut other_mask = blake3::Hasher::new();
-        hash_opt_v3(&mut other_mask, true, 0x07);
+        hash_opt_v3(&mut other_mask, true, 0x07, 80);
         assert_ne!(on.finalize(), other_mask.finalize(), "each mask has its own key");
 
         assert!(!larp_shader::emit::opt_v3(), "the default is off");
@@ -700,7 +708,7 @@ mod fast_shader_tests {
     fn the_cycle14_opt_v3_bits_have_their_own_cache() {
         let key = |mask: u32| {
             let mut h = blake3::Hasher::new();
-            hash_opt_v3(&mut h, true, mask);
+            hash_opt_v3(&mut h, true, mask, 80);
             h.finalize()
         };
         let (base, reach, mbcnt, all) = (key(0x0F), key(0x1F), key(0x2F), key(0x3F));
@@ -720,7 +728,7 @@ mod fast_shader_tests {
     fn the_cycle15_opt_v3_bits_have_their_own_cache() {
         let key = |mask: u32| {
             let mut h = blake3::Hasher::new();
-            hash_opt_v3(&mut h, true, mask);
+            hash_opt_v3(&mut h, true, mask, 80);
             h.finalize()
         };
         let (dflt, c14, dedup, clamp, diet, all) =
@@ -739,6 +747,34 @@ mod fast_shader_tests {
             assert_ne!(a, b, "each mask is its own key");
         }
         assert_eq!(all, diet, "0x1FF names every Cycle 15 bit");
+    }
+
+    /// Cycle 19.3a's cone sinking (`0x200`) is the only pass that reads
+    /// `LARP_SHADER_SINK_PRESSURE`, so only masks that run it key the pressure
+    /// with it: `0x1FF` writes exactly the bytes `19.2` wrote whatever the
+    /// pressure says, while `0x3FF` separates its values (and never shares
+    /// `0x1FF`'s translations).
+    #[test]
+    fn the_cone_sinking_pressure_is_keyed_only_with_its_bit() {
+        let key = |mask: u32, pressure: u32| {
+            let mut h = blake3::Hasher::new();
+            hash_opt_v3(&mut h, true, mask, pressure);
+            h.finalize()
+        };
+        assert_eq!(key(0x1FF, 80), key(0x1FF, 64), "0x1FF never reads the pressure");
+        assert_eq!(key(0x1FF, 80), key(0x1FF, 112));
+        assert_ne!(key(0x3FF, 80), key(0x3FF, 64), "0x3FF keys the pressure");
+        assert_ne!(key(0x3FF, 80), key(0x3FF, 112));
+        assert_eq!(key(0x3FF, 80), key(0x3FF, 80), "the same run keeps its key");
+        assert_ne!(key(0x3FF, 80), key(0x1FF, 80), "0x3FF never shares 19.2's cache");
+        assert!(larp_shader::emit::opt_v3_sinks_cones(0x200));
+        assert!(larp_shader::emit::opt_v3_sinks_cones(0x3FF));
+        assert!(!larp_shader::emit::opt_v3_sinks_cones(0x1FF));
+        assert_eq!(
+            larp_shader::emit::sink_pressure_threshold(),
+            80,
+            "the default pressure is GA104's 96-VGPR cliff minus ABI headroom"
+        );
     }
 }
 

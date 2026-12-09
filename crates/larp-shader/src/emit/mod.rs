@@ -207,6 +207,7 @@ thread_local! {
     pub(crate) static TEST_NVIDIA_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_MS_CLAMP_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_STRENGTH_REDUCE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_SINK_PRESSURE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_OPT_NVIDIA_UNIFORM_HANDLES` (default on): on an NVIDIA host, a
@@ -340,13 +341,27 @@ pub(crate) const OPT_V3_EXACT_MBCNT_LANE: u32 = 1 << 5;        // 0x20
 pub(crate) const OPT_V3_DEDUP_HEAP_HANDLES: u32 = 1 << 6;      // 0x40
 pub(crate) const OPT_V3_CLAMP_AND_VEC_LOADS: u32 = 1 << 7;     // 0x80
 pub(crate) const OPT_V3_BITCAST_AND_SELECT_DIET: u32 = 1 << 8; // 0x100
+/// The Cycle 19.3 passes: the cone sinking of pure per-lane work across a
+/// long-latency stall (`bitcode::opt::Module::sink_cones_for_pressure`), the
+/// `waveReadLaneFirst` anchors of provably wave-uniform SGPR chains
+/// (`lower::Lower::anchor_uniform_sgpr`), and the Tier-B `halves` LDS slot's
+/// elision where the counter it holds is always zero
+/// (`lower::need_halves_counter`).
+pub(crate) const OPT_V3_CONE_SINKING: u32 = 1 << 9; // 0x200
 
 /// Every [`opt_v3`] pass: what `LARP_SHADER_OPT_V3=1` runs without a mask.
-/// (The Cycle 14/15 passes stay opt-in via `LARP_SHADER_OPT_V3_MASK`.)
+/// (The Cycle 14/15/19.3 passes stay opt-in via `LARP_SHADER_OPT_V3_MASK`.)
 pub(crate) const OPT_V3_ALL: u32 = 0x0F;
 
 /// Every [`opt_v3`] pass a mask may name.
-pub(crate) const OPT_V3_MASKABLE: u32 = 0x1FF;
+pub(crate) const OPT_V3_MASKABLE: u32 = 0x3FF;
+
+/// Whether a run with `mask` ([`opt_v3_mask`]) runs [`OPT_V3_CONE_SINKING`]:
+/// the mask under which [`sink_pressure_threshold`] translates anything, so
+/// the one `larp-gpu`'s `shader_cache` keys the pressure with (and only it).
+pub fn opt_v3_sinks_cones(mask: u32) -> bool {
+    mask & OPT_V3_CONE_SINKING != 0
+}
 
 /// The [`opt_v3`] passes the run asks for: [`OPT_V3_ALL`] unless
 /// `LARP_SHADER_OPT_V3_MASK` (decimal or `0x` hex) narrows them.
@@ -371,6 +386,28 @@ pub fn opt_v3_mask() -> u32 {
 
 pub(crate) fn opt_v3_bit(bit: u32) -> bool {
     opt_v3() && (opt_v3_mask() & bit) != 0
+}
+
+/// `LARP_SHADER_SINK_PRESSURE` (default `80`): the 32-bit scalar slots the
+/// clean-up counts as live at a long-latency stall before
+/// [`OPT_V3_CONE_SINKING`] sinks a pure cone across it. The default sits
+/// under GA104's `96`-VGPR occupancy cliff with room for the option
+/// allocator's addresses; `64`, `96` and `112` are the neighbours an A/B
+/// sweeps. Only read with the pass on, and only keyed then (`larp-gpu`'s
+/// `shader_cache`), so `0x1FF` keeps the exact key `19.2` wrote.
+pub fn sink_pressure_threshold() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = TEST_SINK_PRESSURE.get() {
+        return v;
+    }
+    static PRESSURE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PRESSURE.get_or_init(|| {
+        std::env::var("LARP_SHADER_SINK_PRESSURE")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(80)
+    })
 }
 
 /// `LARP_SHADER_ELIDE_SELECTS`: the clean-up's intra-block elision of masked
@@ -422,24 +459,25 @@ mod structural_switch_tests {
         }
     }
 
-    /// The default `OPT_V3_ALL` set stays `0x0F`; the Cycle 15 bits widen what
-    /// a mask may name to `0x1FF` without changing the default.
+    /// The default `OPT_V3_ALL` set stays `0x0F`; the Cycle 15 and 19.3 bits
+    /// widen what a mask may name to `0x3FF` without changing the default.
     #[test]
-    fn the_opt_v3_mask_names_every_cycle15_bit_but_the_default_set_is_unchanged() {
+    fn the_opt_v3_mask_names_every_cycle15_and_19_3_bit_but_the_default_set_is_unchanged() {
         use super::{
             OPT_V3_ALL, OPT_V3_BITCAST_AND_SELECT_DIET, OPT_V3_CLAMP_AND_VEC_LOADS,
-            OPT_V3_DEDUP_HEAP_HANDLES, OPT_V3_MASKABLE,
+            OPT_V3_CONE_SINKING, OPT_V3_DEDUP_HEAP_HANDLES, OPT_V3_MASKABLE,
         };
         assert_eq!(OPT_V3_ALL, 0x0F);
-        assert_eq!(OPT_V3_MASKABLE, 0x1FF);
+        assert_eq!(OPT_V3_MASKABLE, 0x3FF);
         assert_eq!(OPT_V3_DEDUP_HEAP_HANDLES, 0x40);
         assert_eq!(OPT_V3_CLAMP_AND_VEC_LOADS, 0x80);
         assert_eq!(OPT_V3_BITCAST_AND_SELECT_DIET, 0x100);
+        assert_eq!(OPT_V3_CONE_SINKING, 0x200);
         assert_eq!(OPT_V3_ALL & !OPT_V3_MASKABLE, 0, "every default bit is nameable");
         assert_eq!(
             OPT_V3_MASKABLE & !OPT_V3_ALL,
-            0x1F0,
-            "the opt-in bits are Cycle 14's 0x10/0x20 and Cycle 15's 0x40/0x80/0x100"
+            0x3F0,
+            "the opt-in bits are Cycle 14's 0x10/0x20, Cycle 15's 0x40/0x80/0x100 and Cycle 19.3a's 0x200"
         );
     }
 }

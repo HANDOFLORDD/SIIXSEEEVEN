@@ -40,7 +40,7 @@
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use super::{
@@ -417,6 +417,113 @@ struct Tree {
     number: Vec<usize>,
 }
 
+/// [`Module::cone_facts`]: where every instruction is defined and read, how
+/// deep each block's loops are, and the dominator tree's own numbering.
+struct Cones {
+    /// The block each instruction is defined in (`usize::MAX` if none).
+    def_block: Vec<usize>,
+    /// The definition's place in its block: `0` for a `phi`, `position + 1`
+    /// for a body instruction.
+    def_pos: Vec<usize>,
+    /// The natural loops enclosing each block.
+    loop_depth: Vec<u32>,
+    /// Every read of every instruction, by block and place.
+    uses: Vec<Vec<ConeUse>>,
+    /// The values each reached block reads (a `phi`'s incoming values count
+    /// as read in the block of the `phi`).
+    block_use: Vec<HashSet<u32>>,
+    /// The values each reached block defines.
+    block_def: Vec<HashSet<u32>>,
+    /// Reverse-postorder number of each block ([`Tree::number`]).
+    number: Vec<usize>,
+    /// Immediate dominator of each block ([`Tree::idom`]).
+    idom: Vec<usize>,
+}
+
+/// One read of a value ([`Cones::uses`]).
+#[derive(Clone, Copy)]
+enum ConeUse {
+    /// An operand of body instruction `user` at `pos` in `block`
+    /// (`pos == usize::MAX`: the block's branch condition, which no plan
+    /// moves).
+    Body { block: usize, pos: usize, user: u32 },
+    /// An incoming value of a `phi`: no plan moves one.
+    Phi,
+}
+
+impl Cones {
+    /// Whether block `anc` dominates block `node` (never for `usize::MAX`).
+    fn dominates(&self, anc: usize, node: usize) -> bool {
+        if anc == usize::MAX || node == usize::MAX {
+            return false;
+        }
+        let mut node = node;
+        while self.number[node] > self.number[anc] {
+            let next = self.idom[node];
+            if next == node {
+                return false;
+            }
+            node = next;
+        }
+        anc == node
+    }
+
+    /// The lowest block that dominates both `x` and `y`.
+    fn lca(&self, mut x: usize, mut y: usize) -> usize {
+        while x != y {
+            while self.number[x] > self.number[y] {
+                x = self.idom[x];
+            }
+            while self.number[y] > self.number[x] {
+                y = self.idom[y];
+            }
+        }
+        x
+    }
+
+    /// Whether value `v` is defined on every path to `(b, pos)`.
+    fn defined_before(&self, v: u32, b: usize, pos: usize) -> bool {
+        let db = self.def_block[v as usize];
+        if db == usize::MAX {
+            return false;
+        }
+        if db == b {
+            self.def_pos[v as usize] <= pos
+        } else {
+            self.dominates(db, b)
+        }
+    }
+}
+
+/// One accepted [`Module::sink_cones_for_pressure`] plan.
+struct ConePlan {
+    /// The block the clones go in (the stall's own block, or a block it
+    /// dominates where every read of the cone waits).
+    ins: usize,
+    /// The stall the clones go right after, when `ins` is the stall's block
+    /// (`None`: at the top of `ins`).
+    stall: Option<u32>,
+    /// The cone's instructions, operands before consumers.
+    nodes: Vec<u32>,
+    /// The cone's values whose reads all move to clones: they die with the
+    /// originals.
+    retired: Vec<u32>,
+    /// The cone's inputs read from outside it that were not live at the
+    /// stall already: their live ranges now reach the clones.
+    added: Vec<u32>,
+}
+
+/// Where a sunk value's clone stands ([`Module::sink_cones_for_pressure`]).
+struct SunkValue {
+    /// The block the clone is in.
+    ins: usize,
+    /// The stall it stands right after, when `ins` is the stall's own block
+    /// (`None`: at the top of `ins`).
+    stall: Option<u32>,
+    /// The clone itself.
+    clone: V,
+}
+
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
 fn opposite(p: u8) -> u8 {
@@ -619,7 +726,11 @@ impl Module {
                 self.merge(passes);
             }
         }
+        // `LARP_SHADER_OPT_V3_MASK`'s `0x200`: pure per-lane work read after
+        // a long wait is cloned past it, and `DEAD` below reclaims what the
+        // clones replaced.
         if passes & DEAD != 0 {
+            self.sink_cones_for_pressure();
             self.drop_dead();
         }
     }
@@ -678,6 +789,516 @@ impl Module {
             }
             _ => false,
         }
+    }
+
+    /// Whether `id` reads a place whose answer arrives long after the issue:
+    /// a texture sample, load or gather, a raw or typed buffer load, or the
+    /// console ray query's own step. A value computed before one of these and
+    /// read after it sits in a register across the whole wait
+    /// ([`Self::sink_cones_for_pressure`] moves it past).
+    fn is_long_latency_stall(&self, id: u32) -> bool {
+        let Op::Call(f, _) = &self.insts[id as usize].op else {
+            return false;
+        };
+        const STALLS: &[&str] = &[
+            "dx.op.sample",
+            "dx.op.textureLoad",
+            "dx.op.textureGather",
+            "dx.op.rawBufferLoad",
+            "dx.op.bufferLoad",
+            "dx.op.rayQuery_Proceed",
+        ];
+        let name = self.funcs[*f as usize].name.as_str();
+        STALLS.iter().any(|s| name.starts_with(s))
+    }
+
+    /// The 32-bit scalar slots `ty` takes in a register: two for a 64-bit
+    /// value, the fields' own for a structure (`ResRet`, the buffer and
+    /// texture results), one for anything narrower, none for a handle, a
+    /// pointer, an array or nothing at all.
+    fn slot_weight(&self, ty: Ty) -> u32 {
+        match &self.types[ty.0 as usize] {
+            TypeDef::Int(64) | TypeDef::Double => 2,
+            TypeDef::Int(_) | TypeDef::Float => 1,
+            TypeDef::Struct(_, fields) => fields.iter().map(|&f| self.slot_weight(f)).sum(),
+            _ => 0,
+        }
+    }
+
+    /// Whether `id` may be cloned past a stall: [`Self::is_pure_lane_scalar_op`],
+    /// plus the fast-math float arithmetic of [`Op::BinFast`] (never a memory,
+    /// wave, quad, barrier or handle operation, and never a constant-buffer
+    /// read: those stay where the driver's `ULDC` coalescing wants them).
+    fn is_sinkable_pure_op(&self, id: u32) -> bool {
+        if self.is_pure_lane_scalar_op(id) {
+            return true;
+        }
+        match &self.insts[id as usize].op {
+            Op::BinFast(op, _, _, _) => {
+                let is_fp = matches!(
+                    self.types[self.insts[id as usize].ty.0 as usize],
+                    TypeDef::Float | TypeDef::Double
+                );
+                is_fp && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::UDiv)
+            }
+            _ => false,
+        }
+    }
+
+    /// The natural loops enclosing each block: for every back edge `u -> h`
+    /// (`h` dominates `u`), `h` and the blocks that reach `u` without passing
+    /// `h` are one loop deeper.
+    fn loop_depths(&self, facts: &Cones, tree: &Tree) -> Vec<u32> {
+        let n = self.blocks.len();
+        let mut depth = vec![0u32; n];
+        let mut stamp = vec![0u32; n];
+        let mut round = 0u32;
+        for &u in &tree.order {
+            for &h in successors(self.blocks[u].term).iter() {
+                if h == usize::MAX || tree.number[h] == usize::MAX || !facts.dominates(h, u) {
+                    continue;
+                }
+                round += 1;
+                let mut stack = vec![u];
+                stamp[u] = round;
+                depth[u] += 1;
+                while let Some(x) = stack.pop() {
+                    for &p in &tree.preds[x] {
+                        if p == h || stamp[p] == round {
+                            continue;
+                        }
+                        stamp[p] = round;
+                        depth[p] += 1;
+                        stack.push(p);
+                    }
+                }
+                stamp[h] = round;
+                depth[h] += 1;
+            }
+        }
+        depth
+    }
+
+    /// Where every instruction is defined and read, how deep each block's
+    /// loops are, and the dominator tree's own numbering: what
+    /// [`Self::sink_cones_for_pressure`] reads for every stall it visits.
+    fn cone_facts(&self, tree: &Tree) -> Cones {
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut def_pos = vec![usize::MAX; self.insts.len()];
+        let mut uses = vec![Vec::new(); self.insts.len()];
+        let mut block_use = vec![HashSet::new(); self.blocks.len()];
+        let mut block_def = vec![HashSet::new(); self.blocks.len()];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                def_block[p as usize] = b;
+                def_pos[p as usize] = 0;
+                block_def[b].insert(p);
+                if let Op::Phi(incs) = &self.insts[p as usize].op {
+                    for &(v, _) in incs {
+                        if let V::Inst(u) = v {
+                            uses[u as usize].push(ConeUse::Phi);
+                            block_use[b].insert(u);
+                        }
+                    }
+                }
+            }
+            for (pos, &i) in self.blocks[b].body.iter().enumerate() {
+                def_block[i as usize] = b;
+                def_pos[i as usize] = pos + 1;
+                block_def[b].insert(i);
+                let mut operands = Vec::new();
+                for_each_operand(&self.insts[i as usize].op, |v| operands.push(v));
+                for v in operands {
+                    if let V::Inst(u) = v {
+                        uses[u as usize].push(ConeUse::Body { block: b, pos, user: i });
+                        block_use[b].insert(u);
+                    }
+                }
+            }
+            // (A branch's condition is read where the block ends: no sinking
+            // may move it, so its reads are never rewritten.)
+            if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
+                uses[u as usize].push(ConeUse::Body { block: b, pos: usize::MAX, user: u32::MAX });
+                block_use[b].insert(u);
+            }
+        }
+        let mut facts = Cones {
+            def_block,
+            def_pos,
+            loop_depth: Vec::new(),
+            uses,
+            block_use,
+            block_def,
+            number: tree.number.clone(),
+            idom: tree.idom.clone(),
+        };
+        facts.loop_depth = self.loop_depths(&facts, tree);
+        facts
+    }
+
+    /// [`crate::emit::OPT_V3_CONE_SINKING`] (`0x200`): clone a small cone of
+    /// pure per-lane instructions past a long-latency stall
+    /// ([`Self::is_long_latency_stall`]) when that strictly lowers the number
+    /// of 32-bit scalar slots live at the stall, and leave the originals to
+    /// [`DEAD`] once nothing reads them.
+    ///
+    /// The rewrite is 100% SSA-safe and bit-exact: every clone computes the
+    /// same value from the same inputs (the pure ops cannot trap, read,
+    /// write, or see another lane), and only the reads a clone dominates are
+    /// pointed at it ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â every other read keeps the original definition, which
+    /// stays in place until [`DEAD`] proves it unread. No instruction ever
+    /// moves into a deeper loop ([`Self::loop_depths`]).
+    fn sink_cones_for_pressure(&mut self) -> bool {
+        const MAX_INSTS: usize = 65_536;
+        const MAX_BLOCKS: usize = 4_096;
+        const MAX_CONE: usize = 4;
+        const MAX_PLANS: usize = 512;
+        const MAX_PER_BLOCK: usize = 32;
+        if !crate::emit::opt_v3_bit(crate::emit::OPT_V3_CONE_SINKING)
+            || self.blocks.is_empty()
+            || self.insts.len() > MAX_INSTS
+            || self.blocks.len() > MAX_BLOCKS
+        {
+            return false;
+        }
+        let threshold = crate::emit::sink_pressure_threshold();
+        let tree = self.dominator_tree();
+        let facts = self.cone_facts(&tree);
+        let live_out = self.cone_liveness(&facts, &tree);
+        // One plan per value: two cones never sink the same instruction. A
+        // value a plan reads from outside its cone is pinned: it keeps its
+        // place, so every clone's inputs stay exactly the originals' (no
+        // clone ever reads another plan's clone, and no accounting lies).
+        let mut claimed: HashSet<u32> = HashSet::new();
+        let mut pinned: HashSet<u32> = HashSet::new();
+        let mut plans: Vec<ConePlan> = Vec::new();
+        for &b in &tree.order {
+            let mut live = live_out[b].clone();
+            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                live.insert(c);
+            }
+            let body = self.blocks[b].body.clone();
+            let mut made = 0;
+            for (pos, &id) in body.iter().enumerate().rev() {
+                while made < MAX_PER_BLOCK && plans.len() < MAX_PLANS && self.is_long_latency_stall(id) {
+                    let Some(plan) = self.cone_at(&facts, b, pos, id, &live, &claimed, &pinned, threshold, MAX_CONE)
+                    else {
+                        break;
+                    };
+                    for &n in &plan.nodes {
+                        claimed.insert(n);
+                    }
+                    pinned.extend(plan.added.iter().copied());
+                    // (the clones are read where the stall was crossed, and
+                    // the cone's inputs are read after it)
+                    for &n in &plan.retired {
+                        live.remove(&n);
+                    }
+                    for &x in &plan.added {
+                        live.insert(x);
+                    }
+                    made += 1;
+                    plans.push(plan);
+                }
+                live.remove(&id);
+                let mut operands = Vec::new();
+                for_each_operand(&self.insts[id as usize].op, |v| operands.push(v));
+                for v in operands {
+                    if let V::Inst(u) = v {
+                        live.insert(u);
+                    }
+                }
+            }
+        }
+        if plans.is_empty() {
+            return false;
+        }
+        // Where each sunk value may be read as its clone.
+        let mut sinks: HashMap<u32, SunkValue> = HashMap::new();
+        let first_new = self.insts.len() as u32;
+        for plan in &plans {
+            let mut made: HashMap<u32, V> = HashMap::new();
+            for &n in &plan.nodes {
+                let mut op = self.insts[n as usize].op.clone();
+                map_operands(&mut op, |v| match v {
+                    V::Inst(x) => made.get(&x).copied().unwrap_or(v),
+                    _ => v,
+                });
+                let i = self.insts.len() as u32;
+                let (ty, flags) = (self.insts[n as usize].ty, self.insts[n as usize].flags);
+                self.insts.push(Inst { ty, op, flags });
+                made.insert(n, V::Inst(i));
+                sinks.insert(
+                    n,
+                    SunkValue {
+                        ins: plan.ins,
+                        stall: plan.stall,
+                        clone: V::Inst(i),
+                    },
+                );
+            }
+            let clones: Vec<u32> = plan
+                .nodes
+                .iter()
+                .map(|n| match made[n] {
+                    V::Inst(i) => i,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let body = &mut self.blocks[plan.ins].body;
+            // (the insertion's own anchor is an instruction's id, so the
+            // plans of a block never shift each other's place)
+            let at = match plan.stall {
+                Some(stall) => body.iter().position(|&x| x == stall).map_or(body.len(), |i| i + 1),
+                None => 0,
+            };
+            body.splice(at..at, clones);
+        }
+        for &d in &tree.order {
+            let body = self.blocks[d].body.clone();
+            for &id in &body {
+                if id >= first_new {
+                    continue;
+                }
+                let op = &mut self.insts[id as usize].op;
+                map_operands(op, |v| {
+                    let V::Inst(x) = v else { return v };
+                    let Some(sunk) = sinks.get(&x) else {
+                        return v;
+                    };
+                    if !facts.dominates(sunk.ins, d) {
+                        return v;
+                    }
+                    if sunk.ins == d
+                        && let Some(stall) = sunk.stall
+                        && facts.def_pos[id as usize] <= facts.def_pos[stall as usize]
+                    {
+                        // (read at or before the stall: the original answers)
+                        return v;
+                    }
+                    sunk.clone
+                });
+            }
+        }
+        true
+    }
+
+    /// Block-level liveness over `facts`' reads and definitions: the values
+    /// live out of every reached block, by backward iteration over the
+    /// dominator tree's reverse postorder.
+    fn cone_liveness(&self, facts: &Cones, tree: &Tree) -> Vec<HashSet<u32>> {
+        let n = self.blocks.len();
+        let mut live_in = vec![HashSet::new(); n];
+        let mut live_out = vec![HashSet::new(); n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in tree.order.iter().rev() {
+                let mut out = HashSet::new();
+                for &s in successors(self.blocks[b].term).iter() {
+                    out.extend(live_in[s].iter().copied());
+                }
+                let mut into = out.clone();
+                for d in &facts.block_def[b] {
+                    into.remove(d);
+                }
+                for u in &facts.block_use[b] {
+                    into.insert(*u);
+                }
+                if into != live_in[b] || out != live_out[b] {
+                    live_in[b] = into;
+                    live_out[b] = out;
+                    changed = true;
+                }
+            }
+        }
+        live_out
+    }
+
+    /// The cheapest strictly net-reducing cone at the stall `id` of block `b`
+    /// at `pos`, if the pressure there is over `threshold`
+    /// ([`crate::emit::sink_pressure_threshold`]).
+    fn cone_at(
+        &self,
+        facts: &Cones,
+        b: usize,
+        pos: usize,
+        stall: u32,
+        live: &HashSet<u32>,
+        claimed: &HashSet<u32>,
+        pinned: &HashSet<u32>,
+        threshold: u32,
+        max_cone: usize,
+    ) -> Option<ConePlan> {
+        let pressure: u32 = live
+            .iter()
+            .filter(|&&v| v != stall)
+            .map(|&v| self.slot_weight(self.insts[v as usize].ty))
+            .sum();
+
+        if pressure < threshold {
+            return None;
+        }
+        let mut roots: Vec<u32> = live
+            .iter()
+            .copied()
+            .filter(|&v| v != stall && !claimed.contains(&v))
+            .collect();
+        roots.sort_unstable();
+        for r in roots {
+            if let Some(plan) = self.cone_from(facts, b, pos, stall, r, live, claimed, pinned, max_cone) {
+                return Some(plan);
+            }
+        }
+        None
+    }
+
+    /// The cone rooted at `root` for the stall at `(b, pos)`: its pure
+    /// operands' cones up to `max_cone` instructions, the one block its
+    /// clones go in, and its strict net-slot accounting.
+    fn cone_from(
+        &self,
+        facts: &Cones,
+        b: usize,
+        pos: usize,
+        stall: u32,
+        root: u32,
+        live: &HashSet<u32>,
+        claimed: &HashSet<u32>,
+        pinned: &HashSet<u32>,
+        max_cone: usize,
+    ) -> Option<ConePlan> {
+        if !self.is_sinkable_pure_op(root)
+            || !facts.defined_before(root, b, pos)
+            || pinned.contains(&root)
+        {
+            return None;
+        }
+        // (consumers first: `inside` is a topological order of the cone)
+        let mut cone = vec![root];
+        let mut inside: HashSet<u32> = HashSet::from([root]);
+        let mut external: Vec<u32> = Vec::new();
+        let mut k = 0;
+        while k < cone.len() {
+            let n = cone[k];
+            k += 1;
+            let mut operands = Vec::new();
+            for_each_operand(&self.insts[n as usize].op, |v| operands.push(v));
+            for v in operands {
+                let V::Inst(u) = v else { continue };
+                if inside.contains(&u) {
+                    continue;
+                }
+                if cone.len() < max_cone
+                    && !claimed.contains(&u)
+                    && !pinned.contains(&u)
+                    && self.is_sinkable_pure_op(u)
+                    && facts.defined_before(u, b, pos)
+                {
+                    inside.insert(u);
+                    cone.push(u);
+                } else {
+                    external.push(u);
+                }
+            }
+        }
+        if external.iter().any(|u| claimed.contains(u)) {
+            // (an input another plan sinks: this cone's clone would read a
+            // value its own plan may retire, and the accounting would lie)
+            return None;
+        }
+        // Every read the cone's values have that no clone will answer: a
+        // `phi`'s incoming value is read on the edge into it, and a branch's
+        // condition is read where the block ends, so no plan moves either.
+        let mut use_blocks: Vec<usize> = Vec::new();
+        let mut in_b = false;
+        for &n in &cone {
+            for u in &facts.uses[n as usize] {
+                match *u {
+                    ConeUse::Phi => return None,
+                    ConeUse::Body { block, pos: p, user } => {
+                        if inside.contains(&user) {
+                            continue;
+                        }
+                        if p == usize::MAX {
+                            return None;
+                        }
+                        use_blocks.push(block);
+                        if block == b && p > pos {
+                            in_b = true;
+                        }
+                    }
+                }
+            }
+        }
+        let ins = if in_b {
+            b
+        } else {
+            let mut it = use_blocks.iter().copied();
+            let mut lca = it.next()?;
+            for x in it {
+                lca = facts.lca(lca, x);
+            }
+            lca
+        };
+        if !facts.dominates(b, ins) {
+            return None;
+        }
+        // Never into a deeper loop than the definition's own.
+        for &n in &cone {
+            let db = facts.def_block[n as usize];
+            if db == usize::MAX || facts.loop_depth[ins] > facts.loop_depth[db] {
+                return None;
+            }
+        }
+        // A value retires when every read it has is either a clone's (its
+        // consumer retires) or one the clone dominates and answers.
+        let mut retired: Vec<u32> = Vec::new();
+        let mut retires: HashMap<u32, bool> = HashMap::new();
+        for &n in &cone {
+            let ok = facts.uses[n as usize].iter().all(|u| match *u {
+                ConeUse::Phi => false,
+                ConeUse::Body { block, pos: p, user } => {
+                    if inside.contains(&user) {
+                        retires.get(&user).copied().unwrap_or(false)
+                    } else {
+                        p != usize::MAX
+                            && facts.dominates(ins, block)
+                            && !(ins == b && block == b && p <= pos)
+                    }
+                }
+            });
+            retires.insert(n, ok);
+            if ok {
+                retired.push(n);
+            }
+        }
+        if retired.is_empty() {
+            return None;
+        }
+        let retired_slots: u32 = retired
+            .iter()
+            .map(|&n| self.slot_weight(self.insts[n as usize].ty))
+            .sum();
+        external.sort_unstable();
+        external.dedup();
+        let added_slots: u32 = external
+            .iter()
+            .filter(|x| !live.contains(x))
+            .map(|&x| self.slot_weight(self.insts[x as usize].ty))
+            .sum();
+        if added_slots >= retired_slots {
+            return None;
+        }
+        let mut nodes = cone;
+        nodes.reverse();
+        Some(ConePlan {
+            ins,
+            stall: (ins == b).then_some(stall),
+            nodes,
+            retired,
+            added: external,
+        })
     }
 
     /// Bit-exact intra-block backward elimination of predicated `select(c, t, f)`
@@ -1778,8 +2399,8 @@ impl Module {
             // and UMin (40) of two constants is that constant: exact, and it
             // takes the clamps the emitter puts on buffer offsets and heap
             // indices out of every access whose offset is one (0, 4, 16, 64).
-            // A clamp of a clamp of the same kind is the tighter clamp Ã¢â‚¬â€
-            // `UMin(UMin(x, c1), c2)` is `UMin(x, min(c1, c2))` Ã¢â‚¬â€ which is
+            // A clamp of a clamp of the same kind is the tighter clamp ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â
+            // `UMin(UMin(x, c1), c2)` is `UMin(x, min(c1, c2))` ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â which is
             // what a heap index the code bounds twice was costing.
             Op::Call(f, ref args) if args.len() == 2 && self.funcs[f as usize].name == "dx.op.binary.i32" => {
                 // (The operands out of the instruction before anything is
@@ -3778,7 +4399,7 @@ impl Module {
     }
 
     /// [`MERGE`]: a block `B` whose only instruction is its branch into `T`,
-    /// where `T` has no other way in, takes `T`'s body and terminator Ã¢â‚¬â€ the
+    /// where `T` has no other way in, takes `T`'s body and terminator ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â the
     /// two blocks are one, and `LOADS`' within-a-block folding crosses what
     /// the console's lowering left as a chain of single-way blocks.
     ///
@@ -5511,7 +6132,7 @@ mod tests {
         }
         let elapsed_mod = t0.elapsed();
 
-        // 3) Benchmark large single-shader lowering + opt + write (200 shaders Ãƒâ€” 400 loop steps).
+        // 3) Benchmark large single-shader lowering + opt + write (200 shaders ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 400 loop steps).
         let mut big_digest = blake3::Hasher::new();
         let t1 = Instant::now();
         let mut big_bytes = 0usize;
@@ -7420,5 +8041,222 @@ mod strength_reduce_tests {
         let (mut m, id) = module_with_mul(8);
         assert!(!m.strength_reduce_mul(), "the switch off rewrites nothing");
         assert!(matches!(m.insts[id as usize].op, Op::Bin(Bin::Mul, ..)));
+    }
+}
+
+/// Cycle 19.3a's cone sinking (`OPT_V3_CONE_SINKING`, `0x200`): pure
+/// per-lane work read after a long-latency stall moves past it when ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â and
+/// only when ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â that strictly lowers the slots live at the stall.
+#[cfg(test)]
+mod cone_sinking_tests {
+    use super::tests::kit;
+    use super::*;
+
+    /// The third optimizer and the pressure as the test sets them, put back
+    /// when dropped.
+    struct Guard {
+        v3: Option<bool>,
+        pressure: Option<u32>,
+    }
+
+    impl Guard {
+        fn set(on: bool, pressure: u32) -> Self {
+            Self {
+                v3: crate::emit::TEST_OPT_V3.replace(Some(on)),
+                pressure: crate::emit::TEST_SINK_PRESSURE.replace(Some(pressure)),
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::emit::TEST_OPT_V3.set(self.v3);
+            crate::emit::TEST_SINK_PRESSURE.set(self.pressure);
+        }
+    }
+
+    /// The positions in block `b` of the instructions `f` picks, in order.
+    fn places(m: &Module, b: usize, f: impl Fn(&Module, u32) -> bool) -> Vec<usize> {
+        m.blocks[b]
+            .body
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| f(m, i))
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    /// How many instructions of the module's blocks `f` picks (an
+    /// instruction [`DEAD`] dropped stays in `insts` but in no block).
+    fn count(m: &Module, f: impl Fn(&Module, u32) -> bool) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| b.phis.iter().chain(b.body.iter()))
+            .filter(|&&i| f(m, i))
+            .count()
+    }
+
+    fn is_and(m: &Module, i: u32) -> bool {
+        matches!(m.insts[i as usize].op, Op::Bin(Bin::And, ..))
+    }
+
+    fn is_shr(m: &Module, i: u32) -> bool {
+        matches!(m.insts[i as usize].op, Op::Bin(Bin::LShr, ..))
+    }
+
+    fn is_add(m: &Module, i: u32) -> bool {
+        matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..))
+    }
+
+    fn is_call(m: &Module, i: u32, name: &str) -> bool {
+        match &m.insts[i as usize].op {
+            Op::Call(f, _) => m.funcs[*f as usize].name == name,
+            _ => false,
+        }
+    }
+
+    /// `x = load; u = lshr(x, 8); r = and(u, 0xFF); s = load; sum = r + s;
+    /// store(sum)`: the two-op unpack cone (`retired = 2`) reads one value
+    /// from outside it (`added = 1`) and is live across the second load.
+    fn unpack_across_a_load() -> Module {
+        let mut k = kit();
+        let b = k.b;
+        let (z, one, eight, mask) = (k.m.i32(0), k.m.i32(1), k.m.i32(8), k.m.i32(0xFF));
+        let x = k.m.call(b, k.reads, vec![z, z]);
+        let u = k.m.bin(b, Bin::LShr, x, eight);
+        let r = k.m.bin(b, Bin::And, u, mask);
+        let s = k.m.call(b, k.reads, vec![one, z]);
+        let sum = k.m.bin(b, Bin::Add, r, s);
+        k.m.call(b, k.writes, vec![sum, sum]);
+        k.m.terminate(b, Term::Ret);
+        k.m
+    }
+
+    #[test]
+    fn cone_sinking_retires_pure_unpack_cone_across_load_stall() {
+        // Off: the unpack stays before the load, as the title wrote it.
+        let mut off = unpack_across_a_load();
+        off.optimise(DEAD);
+        let before = places(&off, 0, is_and);
+        assert_eq!(before.len(), 1, "{:?}", off.blocks[0].body);
+        let loads = places(&off, 0, |m, i| is_call(m, i, "dx.op.bufferLoad.i32"));
+        assert!(before[0] < loads[1], "before the second load: {:?}", off.blocks[0].body);
+
+        // On: the cone is cloned past the load, the originals die with it,
+        // and the slots live across the load drop from two to one.
+        let _on = Guard::set(true, 1);
+        let mut on = unpack_across_a_load();
+        on.optimise(DEAD);
+        let ands = places(&on, 0, is_and);
+        let loads = places(&on, 0, |m, i| is_call(m, i, "dx.op.bufferLoad.i32"));
+        assert_eq!(ands.len(), 1, "one unpack: {:?}", on.blocks[0].body);
+        assert_eq!(count(&on, is_shr), 1, "one shift: {:?}", on.blocks[0].body);
+        assert!(
+            ands[0] > loads[1],
+            "the unpack now stands past both loads: {:?}",
+            on.blocks[0].body
+        );
+        // The loads themselves are untouched, and the store still writes the
+        // sum of the same unpack and load.
+        assert_eq!(count(&on, |m, i| is_call(m, i, "dx.op.bufferLoad.i32")), 2);
+        assert_eq!(count(&on, is_add), 1);
+    }
+
+    #[test]
+    fn cone_sinking_refuses_non_reducing_cone() {
+        // `r = x + y` reads two values that are not live across the load:
+        // moving it would only add them to the load's live set.
+        let _on = Guard::set(true, 1);
+        let mut k = kit();
+        let b = k.b;
+        let (z, one, two) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(b, k.reads, vec![z, z]);
+        let y = k.m.call(b, k.reads, vec![one, z]);
+        let r = k.m.bin(b, Bin::Add, x, y);
+        let s = k.m.call(b, k.reads, vec![two, z]);
+        let sum = k.m.bin(b, Bin::Add, r, s);
+        k.m.call(b, k.writes, vec![sum, sum]);
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(DEAD);
+        let adds = places(&k.m, 0, is_add);
+        let loads = places(&k.m, 0, |m, i| is_call(m, i, "dx.op.bufferLoad.i32"));
+        assert_eq!(adds.len(), 2, "{:?}", k.m.blocks[0].body);
+        assert!(
+            adds[0] < loads[2],
+            "the two-input cone stays before the third load: {:?}",
+            k.m.blocks[0].body
+        );
+    }
+
+    #[test]
+    fn cone_sinking_never_sinks_into_a_deeper_loop() {
+        // `r` is computed before the loop and read in its body: sinking it
+        // into the header would compute it on every trip, so it stays put
+        // however much pressure the body carries.
+        let mut k = kit();
+        let (b0, b1, b2) = (k.b, k.m.new_block(), k.m.new_block());
+        let (z, one, mask) = (k.m.i32(0), k.m.i32(1), k.m.i32(0x7F));
+        let x = k.m.call(b0, k.reads, vec![z, z]);
+        let r = k.m.bin(b0, Bin::Add, x, one);
+        k.m.terminate(b0, Term::Br(b1));
+        let s = k.m.call(b1, k.reads, vec![one, z]);
+        let y = k.m.bin(b1, Bin::And, s, mask);
+        let sum = k.m.bin(b1, Bin::Add, r, y);
+        let again = k.m.cmp(b1, pred::NE, y, z);
+        k.m.terminate(b1, Term::CondBr(again, b1, b2));
+        k.m.call(b2, k.writes, vec![sum, sum]);
+        k.m.terminate(b2, Term::Ret);
+        let _on = Guard::set(true, 1);
+        k.m.optimise(DEAD);
+        let adds = places(&k.m, b0, is_add);
+        assert_eq!(
+            adds.len(),
+            1,
+            "the pre-loop add stays in the entry: {:?}",
+            k.m.blocks[b0].body
+        );
+        assert!(
+            places(&k.m, b1, is_and).len() == 1 && places(&k.m, b1, is_add).len() == 1,
+            "nothing was cloned into the loop: {:?}",
+            k.m.blocks[b1].body
+        );
+        assert_eq!(count(&k.m, is_add), 2, "the sum and the pre-loop add remain");
+    }
+
+    #[test]
+    fn cone_sinking_preserves_rayquery_proceed_and_sinks_material_unpack() {
+        // The console ray query's loop: the material unpack computed before
+        // it is read only by the hit block, so it sinks there, and the
+        // `Proceed` call and the branch on its `i1` are untouched.
+        let mut k = kit();
+        let (b0, b1, b2) = (k.b, k.m.new_block(), k.m.new_block());
+        let i1t = k.m.int(1);
+        let pty = k.m.func_ty(i1t, vec![]);
+        k.m.ptr(pty);
+        let proceed = k.m.function("dx.op.rayQuery_Proceed", pty, Some(Attr::ReadNone), false);
+        let (z, eight, mask) = (k.m.i32(0), k.m.i32(8), k.m.i32(0xFF));
+        let x = k.m.call(b0, k.reads, vec![z, z]);
+        let u = k.m.bin(b0, Bin::LShr, x, eight);
+        let r = k.m.bin(b0, Bin::And, u, mask);
+        k.m.terminate(b0, Term::Br(b1));
+        let p = k.m.call(b1, proceed, vec![]);
+        k.m.terminate(b1, Term::CondBr(p, b1, b2));
+        k.m.call(b2, k.writes, vec![r, r]);
+        k.m.terminate(b2, Term::Ret);
+        let _on = Guard::set(true, 1);
+        k.m.optimise(DEAD);
+        // The traversal is exactly as the lowering wrote it.
+        assert_eq!(count(&k.m, |m, i| is_call(m, i, "dx.op.rayQuery_Proceed")), 1);
+        assert_eq!(
+            k.m.blocks[b1].term.map(|t| matches!(t, Term::CondBr(..))),
+            Some(true),
+            "the branch on its i1 stays"
+        );
+        // The unpack moved into the hit block, and the original is reclaimed.
+        assert!(places(&k.m, b0, is_and).is_empty(), "{:?}", k.m.blocks[b0].body);
+        let ands = places(&k.m, b2, is_and);
+        assert_eq!(ands.len(), 1, "the unpack stands in the hit block: {:?}", k.m.blocks[b2].body);
+        assert_eq!(count(&k.m, is_and), 1);
+        assert_eq!(count(&k.m, is_shr), 1);
     }
 }
