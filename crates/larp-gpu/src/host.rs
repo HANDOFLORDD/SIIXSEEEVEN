@@ -9074,17 +9074,24 @@ impl Host {
             Some(std::time::Instant::now() + std::time::Duration::from_micros(emergency_remaining_us))
         };
         let record_started = spike.then(std::time::Instant::now);
+        // Every op this submission drains, recorded onto `list` once at the
+        // end: a Tier-3 burst used to record each of its `1,301` changes on
+        // its own (`1,301` `ResourceBarrier` calls, three `Vec`s each), where
+        // [`MipRecorder::record_batched`] coalesces a whole submission's runs
+        // into one call without changing the recorded order.
+        let mut all_ops = first;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                batch.record(&list, &first);
                 if !unbounded {
+                    let loop_started = std::time::Instant::now();
                     loop {
                         let now = std::time::Instant::now();
                         let past_deadline = now >= deadline;
                         let pending_now = crate::mips::pending_upload_bytes();
-                        max_tier = max_tier.max(crate::mips::drain_tier(pending_now, backlog_cap));
+                        let tier = crate::mips::drain_tier(pending_now, backlog_cap);
+                        max_tier = max_tier.max(tier);
                         let valve_rem_now =
                             valve_deadline.map_or(u64::MAX, |vd| vd.saturating_duration_since(now).as_micros() as u64);
                         let emergency_rem_now =
@@ -9099,6 +9106,20 @@ impl Host {
                                 emergency_ms,
                             )
                         {
+                            // A Tier-3 backlog drains unbounded so staging
+                            // memory cannot run away, but one submission takes
+                            // at most `TIER3_BURST_CHANGES` changes or
+                            // `TIER3_BURST_MS` of it: the next frame drains
+                            // the next slice in a millisecond or two instead
+                            // of one frame holding the title for hundreds.
+                            if crate::mips::tier3_burst_spent(
+                                tier,
+                                past_deadline,
+                                changes_drained,
+                                loop_started.elapsed().as_millis() as u64,
+                            ) {
+                                break;
+                            }
                             let Some(ops) = crate::mips::take_one_change() else { break };
                             if past_deadline {
                                 valve_changes += 1;
@@ -9106,7 +9127,7 @@ impl Host {
                             }
                             changes_drained += 1;
                             shows_drained += ops.iter().filter(|op| matches!(op, Op::Shows { .. })).count() as u64;
-                            batch.record(&list, &ops);
+                            all_ops.extend(ops);
                         } else {
                             // Past the frame's wall clock and the valve allows no
                             // more (healthy backlog, or its own wall clock is
@@ -9122,13 +9143,14 @@ impl Host {
                             }
                             shows_budget = shows_budget.saturating_sub(shows.len());
                             shows_drained += shows.len() as u64;
-                            batch.record(&list, &shows);
+                            all_ops.extend(shows);
                         }
                     }
                 }
                 if valve_changes > 0 {
                     crate::xray_deep::record_mip_valve_trigger(valve_changes, valve_bytes);
                 }
+                batch.record(&list, &all_ops);
                 crate::xray_deep::sample_mip_pending(crate::mips::pending_upload_bytes());
                 batch.rest(&list);
                 if let Some(t) = record_started {

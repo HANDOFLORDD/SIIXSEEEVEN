@@ -544,7 +544,7 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS: Mutex<VecDeque<Op>> = Mutex::new(VecDeque::new());
 
 /// Total staging bytes currently pinned inside [`OPS`] across queued
 /// [`Op::Upload`] entries. Updated strictly under [`OPS`]'s lock via
@@ -558,11 +558,11 @@ fn op_upload_bytes(op: &Op) -> u64 {
     }
 }
 
-fn push_ops(queue: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
+fn push_ops(queue: &mut VecDeque<Op>, ops: impl IntoIterator<Item = Op>) {
     let mut added = 0u64;
     for op in ops {
         added = added.saturating_add(op_upload_bytes(&op));
-        queue.push(op);
+        queue.push_back(op);
     }
     if added > 0 {
         let now = PENDING_UPLOAD_BYTES.fetch_add(added, Relaxed) + added;
@@ -570,8 +570,17 @@ fn push_ops(queue: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-fn drain_ops(queue: &mut Vec<Op>, count: usize) -> Vec<Op> {
-    let drained: Vec<Op> = queue.drain(..count).collect();
+/// The front `count` of `queue`, in order. A `VecDeque` drains its front by
+/// moving its ring's head over those `count`, so the ops the queue keeps are
+/// never touched; the `Vec::drain` this replaced shifted every one of them
+/// left, on every change, which at a 1 GB backlog (~50,000 ops) was ~185 us
+/// of pure memory shifting per change.
+fn take_front<T>(queue: &mut VecDeque<T>, count: usize) -> Vec<T> {
+    queue.drain(..count).collect()
+}
+
+fn drain_ops(queue: &mut VecDeque<Op>, count: usize) -> Vec<Op> {
+    let drained = take_front(queue, count);
     let mut removed = 0u64;
     for op in &drained {
         removed = removed.saturating_add(op_upload_bytes(op));
@@ -880,6 +889,30 @@ pub(crate) fn valve_allows_drain(
     }
 }
 
+/// The changes one submission past its frame's wall clock drains of a Tier-3
+/// backlog (`> 4 × LARP_MIP_MAX_BACKLOG_MB`, [`drain_tier`]) at most.
+pub(crate) const TIER3_BURST_CHANGES: u64 = 512;
+
+/// The wall-clock milliseconds that same submission's drain loop may take at
+/// most.
+pub(crate) const TIER3_BURST_MS: u64 = 24;
+
+/// Whether a submission's Tier-3 drain has taken its slice, and should leave
+/// the rest of the backlog to the frame 16–32 ms later: `tier` is the
+/// backlog's ([`drain_tier`]), `past_deadline` whether the frame's wall clock
+/// is spent, `changes` how many changes this submission has drained and
+/// `elapsed_ms` the wall clock its drain loop has taken.
+///
+/// Only a Tier-3 drain past its deadline is sliced: below it the frame's own
+/// budget ends the drain, and a Tier-3 drain before the deadline is spending a
+/// frame that still has room. Without the slice a runaway backlog could hold
+/// one frame for hundreds of milliseconds (`[MIP_SPIKE]` run 1922: `267.90 ms`
+/// of recording for `1,301` changes), where a slice drains in a millisecond or
+/// two and the next frame takes the next.
+pub(crate) fn tier3_burst_spent(tier: u8, past_deadline: bool, changes: u64, elapsed_ms: u64) -> bool {
+    past_deadline && tier >= 3 && (changes >= TIER3_BURST_CHANGES || elapsed_ms >= TIER3_BURST_MS)
+}
+
 /// Whether a submission drains every change with no wall-clock bound: the
 /// switch is off (`time_budget_ms == 0`), the world is still being entered
 /// ([`WARMUP_PRESENTS`]), or the byte budget was asked for by name.
@@ -916,11 +949,8 @@ pub(crate) fn remaining_us(presented: u64, budget_ms: u64) -> u64 {
 /// yet). A change is its uploads and copies through the [`Op::Shows`] that
 /// ends it; ops before any show belong to a change a worker is still
 /// finishing, and are never taken alone (a half-made texture would show).
-fn first_change(costs: &[(u64, bool)]) -> usize {
-    match costs.iter().position(|&(_, ends)| ends) {
-        Some(end) => end + 1,
-        None => 0,
-    }
+fn first_change(mut ends: impl Iterator<Item = bool>) -> usize {
+    ends.position(|ends| ends).map_or(0, |end| end + 1)
 }
 
 /// The queue's first whole change: its uploads and copies through the
@@ -930,9 +960,9 @@ fn first_change(costs: &[(u64, bool)]) -> usize {
 /// they wait for the change to finish).
 pub(crate) fn take_one_change() -> Option<Vec<Op>> {
     let mut queue = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let costs: Vec<(u64, bool)> =
-        queue.iter().map(|op| (0, matches!(op, Op::Shows { .. }))).collect();
-    let count = first_change(&costs);
+    // The scan stops at the first show: the one to three ops of the queue's
+    // leading change, never the whole backlog.
+    let count = first_change(queue.iter().map(|op| matches!(op, Op::Shows { .. })));
     if count == 0 {
         return None;
     }
@@ -948,8 +978,8 @@ pub(crate) const POST_DEADLINE_SHOWS: usize = 64;
 /// at most `cap`. Each op is `(is a show, its texture is made)`: a show whose
 /// texture a drain would still have to make (`Maker::Drain`: a `CreateHeap` on
 /// the submit thread) stops the count, and so does any op that is not a show.
-pub(crate) fn ready_shows(is_show_made: &[(bool, bool)], cap: usize) -> usize {
-    is_show_made.iter().take(cap).take_while(|&&(show, made)| show && made).count()
+pub(crate) fn ready_shows(is_show_made: impl Iterator<Item = (bool, bool)>, cap: usize) -> usize {
+    is_show_made.take(cap).take_while(|&(show, made)| show && made).count()
 }
 
 /// The queue's leading shows whose textures are already made, at most
@@ -965,14 +995,18 @@ pub(crate) fn take_ready_shows_only() -> Vec<Op> {
 /// has already taken some of its [`POST_DEADLINE_SHOWS`].
 pub(crate) fn take_ready_shows_only_capped(cap: usize) -> Vec<Op> {
     let mut queue = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let is_show_made: Vec<(bool, bool)> = queue
-        .iter()
-        .map(|op| match op {
+    // Lazy and capped: at most `cap` leading ops are looked at, and nothing
+    // is allocated to look at them.
+    let count = ready_shows(
+        queue.iter().map(|op| match op {
             Op::Shows { hosted, .. } => (true, hosted.is_made()),
             Op::Upload { .. } | Op::Copy { .. } => (false, false),
-        })
-        .collect();
-    let count = ready_shows(&is_show_made, cap);
+        }),
+        cap,
+    );
+    if count == 0 {
+        return Vec::new();
+    }
     drain_ops(&mut queue, count)
 }
 
@@ -1066,13 +1100,21 @@ fn op_bytes(op: &Op) -> u64 {
 /// within `remaining` bytes (`0`: all of it): whole changes, in order, and
 /// one complete change at least when there is one, so a change larger than
 /// the budget takes a frame of its own instead of never.
-fn within(costs: &[(u64, bool)], remaining: u64) -> (usize, u64) {
+///
+/// One pass over `costs`, lazily: the scan never builds the per-op cost list
+/// the caller used to allocate for the whole backlog.
+fn within(costs: impl Iterator<Item = (u64, bool)>, remaining: u64) -> (usize, u64) {
     if remaining == 0 {
-        return (costs.len(), costs.iter().map(|&(bytes, _)| bytes).sum());
+        let (mut count, mut bytes) = (0, 0u64);
+        for (cost, _) in costs {
+            count += 1;
+            bytes = bytes.saturating_add(cost);
+        }
+        return (count, bytes);
     }
     let (mut count, mut taken) = (0, 0u64);
     let mut change_bytes = 0u64;
-    for (i, &(bytes, ends)) in costs.iter().enumerate() {
+    for (i, (bytes, ends)) in costs.enumerate() {
         change_bytes += bytes;
         if !ends {
             continue;
@@ -1105,11 +1147,8 @@ pub(crate) fn take_budgeted(max_bytes: u64) -> Vec<Op> {
     } else {
         max_bytes.saturating_sub(TAKEN.load(Relaxed))
     };
-    let costs: Vec<(u64, bool)> = queue
-        .iter()
-        .map(|op| (op_bytes(op), matches!(op, Op::Shows { .. })))
-        .collect();
-    let (count, bytes) = within(&costs, remaining);
+    let costs = queue.iter().map(|op| (op_bytes(op), matches!(op, Op::Shows { .. })));
+    let (count, bytes) = within(costs, remaining);
     if count == 0 {
         return Vec::new();
     }
@@ -3481,11 +3520,30 @@ pub(crate) fn line(frames: f64) {
 mod budget_tests {
     use super::{
         DEFAULT_EMERGENCY_BUDGET_MS, DEFAULT_MAX_BACKLOG_MB, DEFAULT_VALVE_BUDGET_MS, POST_DEADLINE_SHOWS,
-        WARMUP_PRESENTS, add_frame_us, backlog_exceeded, drain_tier, drains_everything, emergency_backlog_bytes,
-        first_change, hard_oom_backlog_bytes, mip_barrier_runs, parse_batch_mip_barriers, parse_budget,
-        parse_emergency_budget_ms, parse_max_backlog_bytes, parse_mips_precreate, parse_time_budget_ms,
-        parse_valve_budget_ms, ready_shows, remake_slots, remaining_us, valve_allows_drain, within,
+        TIER3_BURST_CHANGES, TIER3_BURST_MS, WARMUP_PRESENTS, add_frame_us, backlog_exceeded, drain_tier,
+        drains_everything, emergency_backlog_bytes, hard_oom_backlog_bytes, mip_barrier_runs,
+        parse_batch_mip_barriers, parse_budget, parse_emergency_budget_ms, parse_max_backlog_bytes,
+        parse_mips_precreate, parse_time_budget_ms, parse_valve_budget_ms, remake_slots, remaining_us, take_front,
+        tier3_burst_spent, valve_allows_drain,
     };
+
+    // The queue's own scans take iterators (they never build a cost list for
+    // the whole backlog); these say the same over the slices the tests build.
+
+    /// [`super::within`] over a queue's ops' costs, as the drain sees them.
+    fn within(costs: &[(u64, bool)], remaining: u64) -> (usize, u64) {
+        super::within(costs.iter().copied(), remaining)
+    }
+
+    /// [`super::first_change`] over a queue's ops' costs.
+    fn first_change(costs: &[(u64, bool)]) -> usize {
+        super::first_change(costs.iter().map(|&(_, ends)| ends))
+    }
+
+    /// [`super::ready_shows`] over a queue's ops.
+    fn ready_shows(is_show_made: &[(bool, bool)], cap: usize) -> usize {
+        super::ready_shows(is_show_made.iter().copied(), cap)
+    }
 
     /// One change: two ops that copy something, then the show that ends it.
     fn change(bytes: u64) -> [(u64, bool); 3] {
@@ -3870,5 +3928,59 @@ mod budget_tests {
         assert_eq!(remake_slots(&[], slots_of), Vec::new());
         assert_eq!(remake_slots(&[1, 2], slots_of), Vec::new(), "a handle no slot shows");
         assert_eq!(remake_slots(&[9, 9, 9], slots_of), [300, 400]);
+    }
+
+    /// A Tier-3 backlog past the frame's wall clock is drained in slices: at
+    /// most [`TIER3_BURST_CHANGES`] changes or [`TIER3_BURST_MS`] of the
+    /// drain loop, whichever comes first, and only then.
+    #[test]
+    fn a_tier_three_drain_past_its_deadline_is_sliced() {
+        assert!(TIER3_BURST_CHANGES > 0 && TIER3_BURST_MS > 0);
+        // Under the slice, and past the deadline, in Tier 3: keep draining.
+        assert!(!tier3_burst_spent(3, true, 0, 0));
+        assert!(!tier3_burst_spent(3, true, TIER3_BURST_CHANGES - 1, TIER3_BURST_MS - 1));
+        // The slice's change ceiling, or its wall clock, ends it.
+        assert!(tier3_burst_spent(3, true, TIER3_BURST_CHANGES, 0));
+        assert!(tier3_burst_spent(3, true, 0, TIER3_BURST_MS));
+        // Below Tier 3 the tier's own budget ends the drain, not a slice; and
+        // a frame that is not past its deadline still has room to spend.
+        assert!(!tier3_burst_spent(2, true, 5_000, 5_000));
+        assert!(!tier3_burst_spent(0, true, 5_000, 5_000));
+        assert!(!tier3_burst_spent(3, false, 5_000, 5_000));
+    }
+
+    /// A stand-in for a queued op: what the drain's scan reads of one
+    /// (whether it ends a change) and what it takes of the queue (an `Op` is
+    /// a handful of words; unit tests have no device to make one).
+    #[derive(Clone, Copy, Default)]
+    struct StubOp {
+        ends: bool,
+        _payload: [u64; 9],
+    }
+
+    /// Draining a deep queue takes the changes it takes, never the queue
+    /// behind them: the `Vec::drain` this replaced shifted every op it kept
+    /// left on every change (~185 us per change at a 1 GB backlog's ~50,000
+    /// ops, `267.90 ms` for one Tier-3 burst). 2,000 whole changes out of
+    /// 20,000 ops is the same walk down a ring buffer, in microseconds.
+    #[test]
+    fn draining_a_deep_queue_leaves_the_ops_behind_untouched() {
+        const CHANGES: usize = 2_000;
+        // (nine uploads and copies, then the show that ends the change)
+        const OPS: usize = 10;
+        let mut queue: std::collections::VecDeque<StubOp> = (0..CHANGES * OPS)
+            .map(|i| StubOp { ends: i % OPS == OPS - 1, ..StubOp::default() })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut taken = 0;
+        for change in 0..CHANGES {
+            let count = super::first_change(queue.iter().map(|op| op.ends));
+            assert_eq!(count, OPS, "change {change}: a whole change, through its show");
+            taken += take_front(&mut queue, count).len();
+        }
+        let elapsed = started.elapsed();
+        assert!(queue.is_empty(), "every change was drained");
+        assert_eq!(taken, CHANGES * OPS);
+        assert!(elapsed < std::time::Duration::from_millis(100), "draining {CHANGES} changes took {elapsed:?}");
     }
 }
