@@ -8706,7 +8706,8 @@ impl Host {
         // world (the spawn-in textures and car meshes must not be held back),
         // or the old byte budget was asked for by name.
         let unbounded = crate::mips::drains_everything(presented, budget_ms, crate::mips::budget());
-        let mips_started = (crate::spiketrace::enabled() || !unbounded).then(std::time::Instant::now);
+        let spike = crate::spiketrace::enabled();
+        let mips_started = (spike || !unbounded).then(std::time::Instant::now);
         // What is left of the frame's wall clock (a present begins a frame,
         // so several submissions of one frame share the one budget).
         let remaining_us = if unbounded { u64::MAX } else { crate::mips::remaining_us(presented, budget_ms) };
@@ -8715,8 +8716,9 @@ impl Host {
         // changes, shared by every submission of the frame ([`crate::mips::remaining_us`]
         // reads the frame's spent microseconds), instead of draining unbounded
         // above `LARP_MIP_MAX_BACKLOG_MB` for the whole zone crossing. Past
-        // twice the ceiling every change goes unbounded again so staging
-        // memory cannot run away ([`crate::mips::emergency_backlog_bytes`]).
+        // twice the ceiling the emergency budget (`LARP_MIP_EMERGENCY_BUDGET_MS`)
+        // governs, and past four times it the drain is unbounded so staging
+        // memory cannot run away ([`crate::mips::hard_oom_backlog_bytes`]).
         let valve_ms = crate::mips::valve_budget_ms();
         let effective_valve_ms = valve_ms.max(budget_ms);
         let valve_remaining_us = if unbounded || valve_ms == 0 {
@@ -8724,32 +8726,64 @@ impl Host {
         } else {
             crate::mips::remaining_us(presented, effective_valve_ms)
         };
+        let emergency_ms = crate::mips::emergency_budget_ms();
+        let effective_emergency_ms = emergency_ms.max(effective_valve_ms);
+        let emergency_remaining_us = if unbounded || emergency_ms == 0 {
+            u64::MAX
+        } else {
+            crate::mips::remaining_us(presented, effective_emergency_ms)
+        };
         let mut valve_changes = 0u64;
         let mut valve_bytes = 0u64;
+        // The spike autopsy's counters, kept for the whole submission (read
+        // only when `LARP_SPIKE_TRACE_MS` is set and only reported past 15 ms).
+        let mut max_tier = crate::mips::drain_tier(entry_pending, backlog_cap);
+        let mut changes_drained = 0u64;
+        let mut shows_drained = 0u64;
+        let mut record_us = 0u64;
+        let mut ecl_us = 0u64;
+        let mut remake_us = 0u64;
+        let mut remade_slots = 0u64;
+        // The shows this submission may still take past its wall clock.
+        let mut shows_budget = crate::mips::POST_DEADLINE_SHOWS;
         let first = if unbounded {
             crate::mips::take_budgeted(crate::mips::budget())
         } else if remaining_us == 0
-            && !crate::mips::valve_allows_drain(entry_pending, backlog_cap, valve_remaining_us, valve_ms)
+            && !crate::mips::valve_allows_drain(
+                entry_pending,
+                backlog_cap,
+                valve_remaining_us,
+                emergency_remaining_us,
+                valve_ms,
+                emergency_ms,
+            )
         {
-            // The frame's wall clock is spent already and the soft valve allows
-            // no more (healthy backlog, or its own wall clock is spent too):
-            // only the instant binds (a show with no bytes) go this time; the
-            // next frame begins with a whole budget.
-            crate::mips::take_shows_only()
+            // The frame's wall clock is spent already and the valve allows no
+            // more (healthy backlog, or its own wall clock is spent too): only
+            // the instant binds whose texture is already made go this time (a
+            // show with no bytes and no heap to create); the next frame begins
+            // with a whole budget.
+            let shows = crate::mips::take_ready_shows_only();
+            shows_budget = shows_budget.saturating_sub(shows.len());
+            shows
         } else {
             // A frame's first change always goes whole, and an over-backlog
             // queue bypasses the per-frame time cap until it drops back below
             // `LARP_MIP_MAX_BACKLOG_MB`.
             let ops = crate::mips::take_one_change().unwrap_or_default();
-            if remaining_us == 0 && !ops.is_empty() {
-                valve_changes += 1;
-                valve_bytes += entry_pending.saturating_sub(crate::mips::pending_upload_bytes());
+            if !ops.is_empty() {
+                changes_drained += 1;
+                if remaining_us == 0 {
+                    valve_changes += 1;
+                    valve_bytes += entry_pending.saturating_sub(crate::mips::pending_upload_bytes());
+                }
             }
             ops
         };
         if first.is_empty() {
             return;
         }
+        shows_drained += first.iter().filter(|op| matches!(op, Op::Shows { .. })).count() as u64;
         let _zone = larp_tracy::zone!("mips: the handles' copies");
 
         /// A texture one of the changes names, as the list's copies see it.
@@ -8760,10 +8794,20 @@ impl Host {
         }
         type SeenIndex = std::collections::HashMap<usize, usize>;
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<MipSeen>, index: &mut SeenIndex, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+        fn find(
+            seen: &mut Vec<MipSeen>,
+            index: &mut SeenIndex,
+            hosted: &std::sync::Arc<Hosted>,
+            drain_tex_makes: &mut u64,
+        ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
             if let Some(&i) = index.get(&key) {
                 return Some(i);
+            }
+            // A texture this drain has to make is a `CreateHeap` on the submit
+            // thread: counted for the spike autopsy when tracing.
+            if crate::spiketrace::enabled() && !hosted.is_made() {
+                *drain_tex_makes += 1;
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
@@ -8792,6 +8836,9 @@ impl Host {
             /// The staging arenas the uploads were cut from (their pieces
             /// are taken by this submission's number).
             arenas: Vec<usize>,
+            /// How many textures the drain had to make itself: the
+            /// `CreateHeap` calls on the submit thread the spike autopsy wants.
+            drain_tex_makes: u64,
         }
         impl MipRecorder {
             /// Records `ops` onto `list` â€” one barrier call per run of uploads
@@ -8831,8 +8878,8 @@ impl Host {
                         if copy[start] {
                             let Op::Copy { from, into, subresources } = &ops[start] else { continue };
                             let (Some(f), Some(i)) = (
-                                find(&mut self.seen, &mut self.index, from),
-                                find(&mut self.seen, &mut self.index, into),
+                                find(&mut self.seen, &mut self.index, from, &mut self.drain_tex_makes),
+                                find(&mut self.seen, &mut self.index, into, &mut self.drain_tex_makes),
                             ) else {
                                 continue;
                             };
@@ -8868,12 +8915,12 @@ impl Host {
                                     } else {
                                         self.buffers.push(buffer.clone());
                                     }
-                                    let Some(i) = find(&mut self.seen, &mut self.index, into) else { continue };
+                                    let Some(i) = find(&mut self.seen, &mut self.index, into, &mut self.drain_tex_makes) else { continue };
                                     move_to(&mut self.seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                                     pending.push((i, buffer, copies));
                                 }
                                 Op::Shows { handle, hosted } => {
-                                    let _ = find(&mut self.seen, &mut self.index, hosted);
+                                    let _ = find(&mut self.seen, &mut self.index, hosted, &mut self.drain_tex_makes);
                                     self.shows.push((*handle, hosted.clone()));
                                 }
                                 Op::Copy { .. } => unreachable!("a copy is a run of its own"),
@@ -8923,7 +8970,7 @@ impl Host {
                                 } else {
                                     self.buffers.push(buffer.clone());
                                 }
-                                let Some(i) = find(&mut self.seen, &mut self.index, into) else { continue };
+                                let Some(i) = find(&mut self.seen, &mut self.index, into, &mut self.drain_tex_makes) else { continue };
                                 move_to(&mut self.seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                                 // (Only a texture whose state changes is named: a
                                 // run of ops on textures already in the state they
@@ -8948,9 +8995,10 @@ impl Host {
                                 }
                             }
                             Op::Copy { from, into, subresources } => {
-                                let (Some(f), Some(i)) =
-                                    (find(&mut self.seen, &mut self.index, from), find(&mut self.seen, &mut self.index, into))
-                                else {
+                                let (Some(f), Some(i)) = (
+                                    find(&mut self.seen, &mut self.index, from, &mut self.drain_tex_makes),
+                                    find(&mut self.seen, &mut self.index, into, &mut self.drain_tex_makes),
+                                ) else {
                                     continue;
                                 };
                                 move_to(&mut self.seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -8973,7 +9021,7 @@ impl Host {
                                 }
                             }
                             Op::Shows { handle, hosted } => {
-                                let _ = find(&mut self.seen, &mut self.index, hosted);
+                                let _ = find(&mut self.seen, &mut self.index, hosted, &mut self.drain_tex_makes);
                                 self.shows.push((*handle, hosted.clone()));
                             }
                         }
@@ -9018,6 +9066,14 @@ impl Host {
         } else {
             Some(std::time::Instant::now() + std::time::Duration::from_micros(valve_remaining_us))
         };
+        // The emergency budget's own wall clock: the second tier, past twice
+        // the ceiling and under four times it.
+        let emergency_deadline = if unbounded || emergency_ms == 0 {
+            None
+        } else {
+            Some(std::time::Instant::now() + std::time::Duration::from_micros(emergency_remaining_us))
+        };
+        let record_started = spike.then(std::time::Instant::now);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then).
         let sent = unsafe {
@@ -9028,26 +9084,44 @@ impl Host {
                         let now = std::time::Instant::now();
                         let past_deadline = now >= deadline;
                         let pending_now = crate::mips::pending_upload_bytes();
+                        max_tier = max_tier.max(crate::mips::drain_tier(pending_now, backlog_cap));
                         let valve_rem_now =
                             valve_deadline.map_or(u64::MAX, |vd| vd.saturating_duration_since(now).as_micros() as u64);
+                        let emergency_rem_now =
+                            emergency_deadline.map_or(u64::MAX, |ed| ed.saturating_duration_since(now).as_micros() as u64);
                         if !past_deadline
-                            || crate::mips::valve_allows_drain(pending_now, backlog_cap, valve_rem_now, valve_ms)
+                            || crate::mips::valve_allows_drain(
+                                pending_now,
+                                backlog_cap,
+                                valve_rem_now,
+                                emergency_rem_now,
+                                valve_ms,
+                                emergency_ms,
+                            )
                         {
                             let Some(ops) = crate::mips::take_one_change() else { break };
                             if past_deadline {
                                 valve_changes += 1;
                                 valve_bytes += pending_now.saturating_sub(crate::mips::pending_upload_bytes());
                             }
+                            changes_drained += 1;
+                            shows_drained += ops.iter().filter(|op| matches!(op, Op::Shows { .. })).count() as u64;
                             batch.record(&list, &ops);
                         } else {
-                            // Past the frame's wall clock and the soft valve
-                            // allows no more (healthy backlog, or its own wall
-                            // clock is spent): only the instant binds (a show
-                            // with no bytes) still go.
-                            let shows = crate::mips::take_shows_only();
+                            // Past the frame's wall clock and the valve allows no
+                            // more (healthy backlog, or its own wall clock is
+                            // spent): only the instant binds whose textures are
+                            // already made, a capped few, so the drain never
+                            // creates a heap nor remakes a storm of slots.
+                            if shows_budget == 0 {
+                                break;
+                            }
+                            let shows = crate::mips::take_ready_shows_only_capped(shows_budget);
                             if shows.is_empty() {
                                 break;
                             }
+                            shows_budget = shows_budget.saturating_sub(shows.len());
+                            shows_drained += shows.len() as u64;
                             batch.record(&list, &shows);
                         }
                     }
@@ -9057,8 +9131,12 @@ impl Host {
                 }
                 crate::xray_deep::sample_mip_pending(crate::mips::pending_upload_bytes());
                 batch.rest(&list);
+                if let Some(t) = record_started {
+                    record_us = t.elapsed().as_micros() as u64;
+                }
                 crate::cardzones::layer_close(&list);
                 crate::submits::record_list(crate::submits::Why::MipCopy);
+                let ecl_started = spike.then(std::time::Instant::now);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     let ecl_t = crate::xray_deep::enabled().then(std::time::Instant::now);
@@ -9068,6 +9146,9 @@ impl Host {
                     }
                     Ok(())
                 })?;
+                if let Some(t) = ecl_started {
+                    ecl_us = t.elapsed().as_micros() as u64;
+                }
                 Ok(())
             })()
         };
@@ -9094,14 +9175,17 @@ impl Host {
         for buffer in batch.buffers {
             retire(buffer);
         }
+        let drain_tex_makes = batch.drain_tex_makes;
         let MipRecorder { seen, shows, .. } = batch;
         drop(seen);
+        let remake_started = spike.then(std::time::Instant::now);
         if crate::mips::batch_mip_barriers() {
             // One remake per handle and per slot: a texture shown twice in one
             // drain made its slots again twice (and a slot shown for two
             // handles twice over).
             let handles: Vec<u64> = shows.iter().map(|&(handle, _)| handle).collect();
             let slots = crate::mips::remake_slots(&handles, crate::texevents::slots_showing);
+            remade_slots += slots.len() as u64;
             crate::mips::remade(slots.len() as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
@@ -9109,17 +9193,44 @@ impl Host {
         } else {
             for (handle, _) in shows {
                 let slots = crate::texevents::slots_showing(handle);
+                remade_slots += slots.len() as u64;
                 crate::mips::remade(slots.len() as u64);
                 for slot in slots {
                     crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
                 }
             }
         }
+        if let Some(t) = remake_started {
+            remake_us = t.elapsed().as_micros() as u64;
+        }
         if let Some(started) = mips_started {
             let elapsed = started.elapsed().as_micros() as u64;
             crate::spiketrace::record_mips_us(elapsed);
             if !unbounded {
                 crate::mips::add_frame_us(presented, elapsed);
+            }
+            if spike && elapsed >= 15_000 {
+                // The structured autopsy of one mip spike (Chat 2's benchmark
+                // parser reads the `[MIP_SPIKE]` prefix): where the time went,
+                // which tier the backlog sat in, and how many textures the
+                // drain had to make on this thread.
+                let pending_out = crate::mips::pending_upload_bytes();
+                tracing::info!(
+                    "[MIP_SPIKE] elapsed_ms={:.1} tier={} pending_in_mb={:.1} pending_out_mb={:.1} \
+                     changes={} shows={} drain_tex_makes={} record_ms={:.1} ecl_ms={:.1} remake_ms={:.1} \
+                     remade_slots={}",
+                    elapsed as f64 / 1e3,
+                    max_tier,
+                    entry_pending as f64 / (1024.0 * 1024.0),
+                    pending_out as f64 / (1024.0 * 1024.0),
+                    changes_drained,
+                    shows_drained,
+                    drain_tex_makes,
+                    record_us as f64 / 1e3,
+                    ecl_us as f64 / 1e3,
+                    remake_us as f64 / 1e3,
+                    remade_slots,
+                );
             }
         }
     }

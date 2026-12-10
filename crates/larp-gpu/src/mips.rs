@@ -784,37 +784,100 @@ pub(crate) fn valve_budget_ms() -> u64 {
     })
 }
 
-/// The backlog past which the soft valve stops applying and every change is
-/// drained with no wall-clock bound (Tier 2): twice [`max_backlog_bytes`], so
-/// `256` MiB by default (`0`: no cap at all).
+/// Default wall-clock milliseconds a frame's emergency over-backlog mip drains
+/// may spend (`LARP_MIP_EMERGENCY_BUDGET_MS`): fourteen milliseconds, shared by
+/// all of the frame's submissions, for a backlog past twice the ceiling and
+/// under four times it.
+const DEFAULT_EMERGENCY_BUDGET_MS: u64 = 14;
+
+/// The wall-clock milliseconds a frame's emergency over-backlog mip drains may
+/// spend, from `LARP_MIP_EMERGENCY_BUDGET_MS`: [`DEFAULT_EMERGENCY_BUDGET_MS`]
+/// unless set, `0` (or `off`/`false`/`no`) for no bound (the legacy unbounded
+/// Tier 2), the default for a value it cannot read, and [`MOST_TIME_BUDGET_MS`]
+/// for anything past it.
+fn parse_emergency_budget_ms(value: Option<&str>) -> u64 {
+    let Some(value) = value else { return DEFAULT_EMERGENCY_BUDGET_MS };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_EMERGENCY_BUDGET_MS;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<u64>() {
+            Ok(ms) => ms.min(MOST_TIME_BUDGET_MS),
+            Err(_) => DEFAULT_EMERGENCY_BUDGET_MS,
+        },
+    }
+}
+
+/// The wall-clock milliseconds a frame's emergency over-backlog mip drains may
+/// take, from `LARP_MIP_EMERGENCY_BUDGET_MS` (default
+/// [`DEFAULT_EMERGENCY_BUDGET_MS`], `0`: unbounded).
+pub(crate) fn emergency_budget_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_emergency_budget_ms(std::env::var("LARP_MIP_EMERGENCY_BUDGET_MS").ok().as_deref());
+        tracing::info!(
+            ms,
+            "mips: the wall clock a frame's emergency over-backlog mip drains may take (LARP_MIP_EMERGENCY_BUDGET_MS, 0: unbounded)"
+        );
+        ms
+    })
+}
+
+/// The backlog past which the soft valve stops applying (Tier 2): twice
+/// [`max_backlog_bytes`], so `256` MiB by default (`0`: no cap at all).
 pub(crate) fn emergency_backlog_bytes(cap_bytes: u64) -> u64 {
     cap_bytes.saturating_mul(2)
 }
 
+/// The backlog past which a drain is unbounded whichever budget is set (Tier
+/// 3): four times [`max_backlog_bytes`], so `512` MiB by default, the hard
+/// backstop that keeps staging memory from ever running away.
+pub(crate) fn hard_oom_backlog_bytes(cap_bytes: u64) -> u64 {
+    cap_bytes.saturating_mul(4)
+}
+
+/// The tier a queue's pending staging bytes sits in, `0` through `3`: at or
+/// under the ceiling the submission's own wall clock governs, up to twice it
+/// the soft valve, up to four times it the emergency budget, and past that
+/// nothing bounds the drain (`cap_bytes == 0`: the valve is off, tier `0`).
+pub(crate) fn drain_tier(pending_bytes: u64, cap_bytes: u64) -> u8 {
+    if cap_bytes == 0 || !backlog_exceeded(pending_bytes, cap_bytes) {
+        return 0;
+    }
+    if pending_bytes <= emergency_backlog_bytes(cap_bytes) {
+        1
+    } else if pending_bytes <= hard_oom_backlog_bytes(cap_bytes) {
+        2
+    } else {
+        3
+    }
+}
+
 /// Whether a frame that has `pending_bytes` staged may keep draining past its
-/// normal wall clock.
+/// normal wall clock, by [`drain_tier`]:
 ///
-/// Tier 0 (backlog at or under `cap_bytes`): no, the ordinary `2 ms` budget
-/// governs. Tier 1 (`cap_bytes < pending <= 2 * cap_bytes`): yes while the
-/// soft valve has `valve_remaining_us` left this frame. Tier 2 (past
-/// [`emergency_backlog_bytes`]): always, so staging memory cannot run away.
-/// `valve_budget_ms == 0` disables the soft cap (legacy unbounded drain).
+/// Tier 0 (at or under `cap_bytes`): no, the ordinary budget governs. Tier 1
+/// (`cap .. 2 * cap`): yes while the soft valve has `valve_remaining_us` left
+/// this frame. Tier 2 (`2 * cap .. 4 * cap`): yes while the emergency budget
+/// has `emergency_remaining_us` left. Tier 3 (past `4 * cap`): always, so
+/// staging memory cannot run away. `0` for a budget keeps that tier's legacy
+/// unbounded drain.
 pub(crate) fn valve_allows_drain(
     pending_bytes: u64,
     cap_bytes: u64,
     valve_remaining_us: u64,
+    emergency_remaining_us: u64,
     valve_budget_ms: u64,
+    emergency_budget_ms: u64,
 ) -> bool {
-    if !backlog_exceeded(pending_bytes, cap_bytes) {
-        return false;
+    match drain_tier(pending_bytes, cap_bytes) {
+        0 => false,
+        1 => valve_budget_ms == 0 || valve_remaining_us > 0,
+        2 => emergency_budget_ms == 0 || emergency_remaining_us > 0,
+        _ => true,
     }
-    if valve_budget_ms == 0 {
-        return true;
-    }
-    if pending_bytes > emergency_backlog_bytes(cap_bytes) {
-        return true;
-    }
-    valve_remaining_us > 0
 }
 
 /// Whether a submission drains every change with no wall-clock bound: the
@@ -860,12 +923,6 @@ fn first_change(costs: &[(u64, bool)]) -> usize {
     }
 }
 
-/// How many of a queue's leading ops are shows alone (a kept texture bound
-/// at once: no bytes to copy).
-fn leading_shows(costs: &[(u64, bool)]) -> usize {
-    costs.iter().take_while(|&&(_, ends)| ends).count()
-}
-
 /// The queue's first whole change: its uploads and copies through the
 /// [`Op::Shows`] that names the handle's new texture, taken together. `None`
 /// while no change is complete yet (a worker has queued a change's upload and
@@ -882,14 +939,40 @@ pub(crate) fn take_one_change() -> Option<Vec<Op>> {
     Some(drain_ops(&mut queue, count))
 }
 
-/// The queue's leading changes that are a show alone (a kept texture bound at
-/// once: no bytes to copy, microseconds to record). Taken even past a frame's
-/// wall clock, so binds never wait behind a budget.
-pub(crate) fn take_shows_only() -> Vec<Op> {
+/// The most leading shows one submission drains past its frame's wall clock:
+/// enough that binds keep flowing, few enough that a burst of them cannot
+/// spend the frame it had no budget for.
+pub(crate) const POST_DEADLINE_SHOWS: usize = 64;
+
+/// How many of a queue's leading ops are shows whose texture is already made,
+/// at most `cap`. Each op is `(is a show, its texture is made)`: a show whose
+/// texture a drain would still have to make (`Maker::Drain`: a `CreateHeap` on
+/// the submit thread) stops the count, and so does any op that is not a show.
+pub(crate) fn ready_shows(is_show_made: &[(bool, bool)], cap: usize) -> usize {
+    is_show_made.iter().take(cap).take_while(|&&(show, made)| show && made).count()
+}
+
+/// The queue's leading shows whose textures are already made, at most
+/// [`POST_DEADLINE_SHOWS`] of them: taken past a frame's wall clock in place of
+/// the unbounded leading-show drain, so the drain never makes a texture nor
+/// remakes a storm of slots it has no wall clock for; the rest wait for the
+/// next frame's whole budget.
+pub(crate) fn take_ready_shows_only() -> Vec<Op> {
+    take_ready_shows_only_capped(POST_DEADLINE_SHOWS)
+}
+
+/// [`take_ready_shows_only`] with the caller's own cap, for a submission that
+/// has already taken some of its [`POST_DEADLINE_SHOWS`].
+pub(crate) fn take_ready_shows_only_capped(cap: usize) -> Vec<Op> {
     let mut queue = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let costs: Vec<(u64, bool)> =
-        queue.iter().map(|op| (0, matches!(op, Op::Shows { .. }))).collect();
-    let count = leading_shows(&costs);
+    let is_show_made: Vec<(bool, bool)> = queue
+        .iter()
+        .map(|op| match op {
+            Op::Shows { hosted, .. } => (true, hosted.is_made()),
+            Op::Upload { .. } | Op::Copy { .. } => (false, false),
+        })
+        .collect();
+    let count = ready_shows(&is_show_made, cap);
     drain_ops(&mut queue, count)
 }
 
@@ -2007,6 +2090,18 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    // A promoted (kept-level) copy's destination would otherwise be made by
+    // the submit thread's `Host::mips_send` (`Maker::Drain`: a `CreateHeap`
+    // inside a submission). Made here, on the worker, before `exchange` queues
+    // the ops: `MIPS` is held, but that is the same order `Store::trim` already
+    // takes with `texheap`, and `OPS` is not (`exchange` takes it next).
+    if mips_precreate() {
+        for op in &ops {
+            if let Op::Copy { into, .. } = op {
+                let _ = into.texture(crate::texevents::Maker::Thread);
+            }
+        }
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -2553,6 +2648,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
+            // A texture the detile brought nothing into (no copies: a loaded
+            // handle with no bytes where the layout puts them) still gets its
+            // texture made here, off the submit thread, when precreation is on.
+            if mips_precreate() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
@@ -3379,10 +3480,11 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        DEFAULT_MAX_BACKLOG_MB, DEFAULT_VALVE_BUDGET_MS, WARMUP_PRESENTS, add_frame_us, backlog_exceeded,
-        drains_everything, emergency_backlog_bytes, first_change, leading_shows, mip_barrier_runs,
-        parse_batch_mip_barriers, parse_budget, parse_max_backlog_bytes, parse_mips_precreate, parse_time_budget_ms,
-        parse_valve_budget_ms, remake_slots, remaining_us, valve_allows_drain, within,
+        DEFAULT_EMERGENCY_BUDGET_MS, DEFAULT_MAX_BACKLOG_MB, DEFAULT_VALVE_BUDGET_MS, POST_DEADLINE_SHOWS,
+        WARMUP_PRESENTS, add_frame_us, backlog_exceeded, drain_tier, drains_everything, emergency_backlog_bytes,
+        first_change, hard_oom_backlog_bytes, mip_barrier_runs, parse_batch_mip_barriers, parse_budget,
+        parse_emergency_budget_ms, parse_max_backlog_bytes, parse_mips_precreate, parse_time_budget_ms,
+        parse_valve_budget_ms, ready_shows, remake_slots, remaining_us, valve_allows_drain, within,
     };
 
     /// One change: two ops that copy something, then the show that ends it.
@@ -3554,35 +3656,117 @@ mod budget_tests {
         assert_eq!(emergency_backlog_bytes(u64::MAX), u64::MAX, "saturating");
     }
 
-    /// The three tiers of the soft valve: healthy backlog drains nothing extra,
-    /// a tier-1 backlog drains while the frame's valve has time left, and a
-    /// tier-2 backlog drains even with the valve spent.
+    /// The hard OOM backstop is four times the configured ceiling: past it the
+    /// drain is unbounded whatever the budgets say.
     #[test]
-    fn the_soft_valve_drains_only_over_backlog_and_always_past_the_emergency() {
+    fn the_hard_oom_backlog_is_four_times_the_ceiling() {
+        let def = DEFAULT_MAX_BACKLOG_MB << 20;
+        assert_eq!(hard_oom_backlog_bytes(def), def * 4);
+        assert_eq!(hard_oom_backlog_bytes(def), 512 << 20);
+        assert_eq!(hard_oom_backlog_bytes(0), 0, "no cap: no hard tier");
+        assert_eq!(hard_oom_backlog_bytes(u64::MAX), u64::MAX, "saturating");
+    }
+
+    /// The emergency budget parses like the soft valve's: fourteen milliseconds
+    /// unless set, `0` for unbounded, the default for nonsense, a second at
+    /// most.
+    #[test]
+    fn the_emergency_budget_defaults_to_fourteen_ms_and_can_be_turned_off() {
+        assert_eq!(parse_emergency_budget_ms(None), DEFAULT_EMERGENCY_BUDGET_MS);
+        assert_eq!(parse_emergency_budget_ms(Some("")), DEFAULT_EMERGENCY_BUDGET_MS);
+        assert_eq!(parse_emergency_budget_ms(Some("   ")), DEFAULT_EMERGENCY_BUDGET_MS);
+        for off in ["0", "off", "OFF", "false", "no", " Off "] {
+            assert_eq!(parse_emergency_budget_ms(Some(off)), 0, "{off:?} turns the emergency cap off");
+        }
+        assert_eq!(parse_emergency_budget_ms(Some("14")), 14);
+        assert_eq!(parse_emergency_budget_ms(Some(" 9 ")), 9);
+        for bad in ["lots", "-4", "8.5", "0x10"] {
+            assert_eq!(parse_emergency_budget_ms(Some(bad)), DEFAULT_EMERGENCY_BUDGET_MS, "{bad:?} is the default");
+        }
+        assert_eq!(parse_emergency_budget_ms(Some("99999")), 1000, "past a second is a second");
+        assert_eq!(DEFAULT_EMERGENCY_BUDGET_MS, 14, "the documented default");
+    }
+
+    /// Every backlog sits in exactly the tier its bytes say: at or under the
+    /// ceiling tier 0, up to twice it tier 1, up to four times it tier 2, and
+    /// past that the hard tier 3 (`0`: never).
+    #[test]
+    fn the_drain_tier_follows_the_pending_bytes() {
+        let cap = DEFAULT_MAX_BACKLOG_MB << 20;
+        let noise = 1 << 20;
+        assert_eq!(drain_tier(0, cap), 0);
+        assert_eq!(drain_tier(cap, cap), 0, "at the ceiling is tier 0");
+        assert_eq!(drain_tier(cap + noise, cap), 1);
+        assert_eq!(drain_tier(emergency_backlog_bytes(cap), cap), 1, "twice is still tier 1");
+        assert_eq!(drain_tier(emergency_backlog_bytes(cap) + noise, cap), 2);
+        assert_eq!(drain_tier(hard_oom_backlog_bytes(cap), cap), 2, "four times is still tier 2");
+        assert_eq!(drain_tier(hard_oom_backlog_bytes(cap) + noise, cap), 3);
+        assert_eq!(drain_tier(u64::MAX, cap), 3);
+        assert_eq!(drain_tier(u64::MAX, 0), 0, "0 disables the valve");
+    }
+
+    /// The four tiers of the bounded valve: healthy backlog drains nothing
+    /// extra, a tier-1 backlog drains while the soft valve has time left, a
+    /// tier-2 backlog drains while the emergency budget has time left, and the
+    /// hard tier always drains (and a `0` budget keeps its old unbounded tier).
+    #[test]
+    fn the_valve_drains_tier_by_tier() {
         let cap = DEFAULT_MAX_BACKLOG_MB << 20;
         let emergency = emergency_backlog_bytes(cap);
+        let hard = hard_oom_backlog_bytes(cap);
         let noise = 1 << 20;
+        let (valve_ms, emergency_ms) = (DEFAULT_VALVE_BUDGET_MS, DEFAULT_EMERGENCY_BUDGET_MS);
 
         // Tier 0: at or under the ceiling, the ordinary budget governs.
-        for pending in [0, cap / 2, cap, cap] {
-            assert!(!valve_allows_drain(pending, cap, u64::MAX, DEFAULT_VALVE_BUDGET_MS), "tier 0 {pending}");
+        for pending in [0, cap / 2, cap] {
+            assert!(!valve_allows_drain(pending, cap, u64::MAX, u64::MAX, valve_ms, emergency_ms), "tier 0 {pending}");
         }
 
-        // Tier 1: over the ceiling but not past the emergency, bounded by the
-        // frame's remaining soft-valve time.
-        assert!(valve_allows_drain(cap + noise, cap, 1, DEFAULT_VALVE_BUDGET_MS));
-        assert!(!valve_allows_drain(cap + noise, cap, 0, DEFAULT_VALVE_BUDGET_MS), "valve spent");
-        assert!(valve_allows_drain(emergency, cap, 5_000, DEFAULT_VALVE_BUDGET_MS));
+        // Tier 1: over the ceiling, up to twice it, bounded by the frame's
+        // remaining soft-valve time.
+        assert!(valve_allows_drain(cap + noise, cap, 1, u64::MAX, valve_ms, emergency_ms));
+        assert!(!valve_allows_drain(cap + noise, cap, 0, u64::MAX, valve_ms, emergency_ms), "valve spent");
+        assert!(valve_allows_drain(emergency, cap, 5_000, u64::MAX, valve_ms, emergency_ms));
 
-        // Tier 2: past the emergency, always drains (staging OOM guard).
-        assert!(valve_allows_drain(emergency + noise, cap, 0, DEFAULT_VALVE_BUDGET_MS));
-        assert!(valve_allows_drain(u64::MAX, cap, 0, DEFAULT_VALVE_BUDGET_MS));
+        // Tier 2: past twice the ceiling, up to four times it, bounded by the
+        // remaining emergency budget (the valve's own clock is irrelevant).
+        assert!(valve_allows_drain(emergency + noise, cap, 0, 1, valve_ms, emergency_ms), "emergency left");
+        assert!(
+            !valve_allows_drain(emergency + noise, cap, 0, 0, valve_ms, emergency_ms),
+            "emergency spent: it waits for the next frame"
+        );
+        assert!(valve_allows_drain(hard, cap, 0, 1, valve_ms, emergency_ms), "four times is still tier 2");
 
-        // Legacy mode: the soft cap was switched off, so any over-backlog
-        // queue drains unbounded as before.
-        assert!(valve_allows_drain(cap + noise, cap, 0, 0));
-        assert!(!valve_allows_drain(cap, cap, 0, 0), "still needs a backlog");
-        assert!(!valve_allows_drain(u64::MAX, 0, 0, 0), "0 disables the ceiling");
+        // Tier 3: past four times the ceiling, always (staging OOM backstop).
+        assert!(valve_allows_drain(hard + noise, cap, 0, 0, valve_ms, emergency_ms));
+        assert!(valve_allows_drain(u64::MAX, cap, 0, 0, valve_ms, emergency_ms));
+
+        // Legacy modes: a `0` soft valve keeps tier 1 unbounded as before, and
+        // a `0` emergency budget keeps tier 2 unbounded.
+        assert!(valve_allows_drain(cap + noise, cap, 0, 0, 0, emergency_ms));
+        assert!(!valve_allows_drain(cap, cap, 0, 0, 0, emergency_ms), "still needs a backlog");
+        assert!(valve_allows_drain(emergency + noise, cap, 0, 0, valve_ms, 0));
+        assert!(!valve_allows_drain(u64::MAX, 0, 0, 0, 0, 0), "0 disables the ceiling");
+    }
+
+    /// Past the deadline only the leading shows whose textures are already made
+    /// go, a capped few: an unmade one (or a non-show) stops the count.
+    #[test]
+    fn ready_shows_stop_at_an_unmade_texture_or_the_cap() {
+        // (show, made)
+        let queue = [(true, true), (true, true), (true, false), (true, true)];
+        assert_eq!(ready_shows(&queue, POST_DEADLINE_SHOWS), 2, "stopped at the unmade texture");
+        assert_eq!(ready_shows(&queue, 1), 1, "the caller's cap");
+        assert_eq!(ready_shows(&queue, 0), 0);
+        // A non-show first: nothing instant (an upload's bytes are not skipped).
+        assert_eq!(ready_shows(&[(false, false), (true, true)], 64), 0);
+        // A show whose texture the drain made once is ready.
+        assert_eq!(ready_shows(&[(true, true); 3], 64), 3);
+        assert_eq!(ready_shows(&[], 64), 0);
+        // The cap is the documented sixty-four.
+        let many = [(true, true); 100];
+        assert_eq!(ready_shows(&many, POST_DEADLINE_SHOWS), 64);
+        assert_eq!(POST_DEADLINE_SHOWS, 64);
     }
 
     /// The world's entry is never throttled, and neither is a run that asked
@@ -3610,16 +3794,6 @@ mod budget_tests {
         assert_eq!(first_change(&[]), 0);
         // (a show at the front is a change of its own: a kept texture bound)
         assert_eq!(first_change(&[(0, true), (1 << 20, false), (0, true)]), 1);
-    }
-
-    /// Past the frame's wall clock the instant binds still go: a show with no
-    /// bytes to copy costs microseconds.
-    #[test]
-    fn the_instant_binds_go_even_past_the_budget() {
-        let queue = [(0, true), (0, true), (1 << 20, false), (0, true)];
-        assert_eq!(leading_shows(&queue), 2);
-        assert_eq!(leading_shows(&queue[2..]), 0, "an upload first: nothing instant");
-        assert_eq!(leading_shows(&[]), 0);
     }
 
     /// A frame's budget is shared by its submissions and begins again at the

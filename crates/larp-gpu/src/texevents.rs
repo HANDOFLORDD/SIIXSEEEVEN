@@ -612,6 +612,16 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(texture, _)| texture)
     }
 
+    /// Whether its texture was made already, without making it: a plain
+    /// `OnceLock::get`, so a drain past its wall clock can tell the shows it
+    /// may take (a texture already there) from the ones that would make one.
+    ///
+    /// (`true` for a texture the host had no memory for: that ask is answered
+    /// at once, and never makes anything.)
+    pub(crate) fn is_made(&self) -> bool {
+        self.made.get().is_some()
+    }
+
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
