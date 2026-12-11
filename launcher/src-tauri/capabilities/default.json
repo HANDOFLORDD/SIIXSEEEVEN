@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capabilities SIIXSEEEVEN needs: the folder picker and its own window.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

@@ -1,0 +1,16 @@
+# Build outputs and dependencies: never committed.
+src-tauri/target/
+src-tauri/gen/
+node_modules/
+dist/
+.vite/
+
+# Local launcher state (portable mode writes these beside the executable).
+/data/
+/cache/
+/logs/
+/runtime/
+/siixseeeven.json
+
+# Local packaging output.
+dist-pack/
