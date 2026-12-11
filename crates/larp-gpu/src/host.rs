@@ -8735,8 +8735,10 @@ impl Host {
         };
         let tier0_max_slots = crate::mips::tier0_max_slots();
         let tier0_budget_us = crate::mips::tier0_budget_us();
+        let tier1_max_slots = crate::mips::tier1_max_slots();
         let prior_frame_us = if unbounded { 0 } else { crate::mips::frame_spent_us(presented) };
         let prior_tier0_slots = if unbounded { 0 } else { crate::mips::frame_tier0_slots(presented) };
+        let prior_tier1_slots = if unbounded { 0 } else { crate::mips::frame_tier1_slots(presented) };
         let mut valve_changes = 0u64;
         let mut valve_bytes = 0u64;
         // The spike autopsy's counters, kept for the whole submission (read
@@ -8745,6 +8747,7 @@ impl Host {
         let mut max_tier = entry_tier;
         let mut changes_drained = 0u64;
         let mut tier0_changes_drained = 0u64;
+        let mut tier1_changes_drained = 0u64;
         let mut shows_drained = 0u64;
         let mut record_us = 0u64;
         let mut ecl_us = 0u64;
@@ -8764,6 +8767,11 @@ impl Host {
             // This frame already drained at least one Tier-0 change and hit
             // its Tier-0 slot cap or wall-clock budget: defer remaining Tier-0
             // entries cleanly to the next frame.
+            Vec::new()
+        } else if crate::mips::tier1_cap_reached(entry_tier, prior_tier1_slots, tier1_max_slots) {
+            // This frame already drained its Tier-1 slice: defer the rest of
+            // the over-backlog queue in FIFO order to the next frame instead
+            // of dumping it all when the soft valve opens.
             Vec::new()
         } else if remaining_us == 0
             && !crate::mips::valve_allows_drain(
@@ -9093,13 +9101,31 @@ impl Host {
         } else {
             Some(std::time::Instant::now() + std::time::Duration::from_micros(emergency_remaining_us))
         };
-        let record_started = spike.then(std::time::Instant::now);
-        // Every op this submission drains, recorded onto `list` once at the
-        // end: a Tier-3 burst used to record each of its `1,301` changes on
-        // its own (`1,301` `ResourceBarrier` calls, three `Vec`s each), where
-        // [`MipRecorder::record_batched`] coalesces a whole submission's runs
-        // into one call without changing the recorded order.
-        let mut all_ops = first;
+        // The ops this submission has drained but not recorded yet, and how
+        // many whole changes they hold. A chunk of `CHUNK_CHANGES` changes is
+        // recorded as soon as it fills, so the drain's deadlines below measure
+        // the real `batch.record()` cost and not only the queue pops (the
+        // 11–16.7 ms of recording 128 Tier-0 slots was invisible to a budget
+        // that only timed the pops).
+        const CHUNK_CHANGES: u64 = 16;
+        let mut chunk: Vec<Op> = first;
+        let mut chunk_changes = changes_drained;
+        // Records and clears `chunk`, timing it for the `[MIP_SPIKE]` autopsy.
+        macro_rules! flush_chunk {
+            () => {{
+                if !chunk.is_empty() {
+                    let started = spike.then(std::time::Instant::now);
+                    // SAFETY: the caller's (`list` is open on this thread's
+                    // allocator; the ops name live textures and buffers).
+                    batch.record(&list, &chunk);
+                    if let Some(t) = started {
+                        record_us += t.elapsed().as_micros() as u64;
+                    }
+                    chunk.clear();
+                    chunk_changes = 0;
+                }
+            }};
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then).
         let sent = unsafe {
@@ -9123,6 +9149,16 @@ impl Host {
                             tier0_max_slots,
                             tier0_budget_us,
                         ) {
+                            break;
+                        }
+                        if crate::mips::tier1_cap_reached(
+                            tier,
+                            prior_tier1_slots.saturating_add(tier1_changes_drained),
+                            tier1_max_slots,
+                        ) {
+                            // The frame's Tier-1 slice is spent: the rest of
+                            // the over-backlog queue waits in FIFO order for
+                            // the next frame.
                             break;
                         }
                         let valve_rem_now =
@@ -9161,9 +9197,15 @@ impl Host {
                             changes_drained += 1;
                             if tier == 0 {
                                 tier0_changes_drained += 1;
+                            } else if tier == 1 {
+                                tier1_changes_drained += 1;
                             }
                             shows_drained += ops.iter().filter(|op| matches!(op, Op::Shows { .. })).count() as u64;
-                            all_ops.extend(ops);
+                            chunk.extend(ops);
+                            chunk_changes += 1;
+                            if chunk_changes >= CHUNK_CHANGES {
+                                flush_chunk!();
+                            }
                         } else {
                             // Past the frame's wall clock and the valve allows no
                             // more (healthy backlog, or its own wall clock is
@@ -9179,18 +9221,23 @@ impl Host {
                             }
                             shows_budget = shows_budget.saturating_sub(shows.len());
                             shows_drained += shows.len() as u64;
-                            all_ops.extend(shows);
+                            chunk.extend(shows);
                         }
                     }
                 }
                 if valve_changes > 0 {
                     crate::xray_deep::record_mip_valve_trigger(valve_changes, valve_bytes);
                 }
-                batch.record(&list, &all_ops);
+                // Whatever the drain left unrecorded (and, when unbounded, the
+                // frame's first change) is recorded now; `rest` then takes
+                // every texture it named back to its resting state.
+                flush_chunk!();
                 crate::xray_deep::sample_mip_pending(crate::mips::pending_upload_bytes());
-                batch.rest(&list);
-                if let Some(t) = record_started {
-                    record_us = t.elapsed().as_micros() as u64;
+                if let Some(t) = spike.then(std::time::Instant::now) {
+                    batch.rest(&list);
+                    record_us += t.elapsed().as_micros() as u64;
+                } else {
+                    batch.rest(&list);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submits::record_list(crate::submits::Why::MipCopy);
@@ -9268,6 +9315,9 @@ impl Host {
                 crate::mips::add_frame_us(presented, elapsed);
                 if tier0_changes_drained > 0 {
                     crate::mips::add_frame_tier0_slots(presented, tier0_changes_drained);
+                }
+                if tier1_changes_drained > 0 {
+                    crate::mips::add_frame_tier1_slots(presented, tier1_changes_drained);
                 }
             }
             if spike && elapsed >= 15_000 {

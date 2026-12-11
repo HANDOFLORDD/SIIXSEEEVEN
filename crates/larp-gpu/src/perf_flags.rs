@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 pub(crate) const RUNTIME_ONLY: &[&str] = &[
     "LARP_MIP_TIER0_MAX_SLOTS",
     "LARP_MIP_TIER0_BUDGET_MS",
+    "LARP_MIP_TIER1_MAX_SLOTS",
 ];
 
 #[inline]
@@ -127,6 +128,7 @@ mod tests {
     fn runtime_only_vars_are_never_in_shader_switches() {
         assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER0_MAX_SLOTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER0_BUDGET_MS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER1_MAX_SLOTS"));
         for var in RUNTIME_ONLY {
             assert!(
                 !larp_shader::SWITCHES.contains(var),
