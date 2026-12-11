@@ -47,6 +47,17 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
 
+/// How long the title's fence wait may block in `WaitOnAddress` before it
+/// looks at the fence qword again, in milliseconds.
+///
+/// `fence::set()` on our side wakes waiters at once via `WakeByAddressAll`,
+/// so this is only a safety net, not the wake-up path: a 1 ms timeout made
+/// the OS timers fire ~16–35 times on a GPU-bound frame for no benefit.
+/// 25 ms keeps the net responsive while letting a truly stuck wait park
+/// (GPL-3.0: ported from `larpcity/larp` `#5602` / `skuza-oss/vodka`
+/// `f57e5a41`).
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
     let fallback = || {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -96,7 +107,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS) };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();

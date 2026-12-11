@@ -6916,6 +6916,130 @@ pub(crate) fn set_line_landing(landing: bool) {
 /// microseconds from a flight's landing to the reset of its lists.
 static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// `LARP_MMCSS_RELAY`: whether [`lander`] and [`relay_worker`] register with
+/// MMCSS's "Games" task. `1`/`on`/`true` force it on, `0`/`off`/`false`
+/// disable it, and unset (or anything else) auto-enables it on a CPU with
+/// more than 12 logical processors, where the scheduler has spare cores to
+/// park a boosted thread on. `cpus` is a parameter so the threshold is
+/// testable without the host's own core count.
+fn parse_mmcss_relay(value: Option<&str>, cpus: usize) -> bool {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => cpus > 12,
+    }
+}
+
+/// [`parse_mmcss_relay`] read once from the environment.
+fn mmcss_relay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_mmcss_relay(
+            std::env::var("LARP_MMCSS_RELAY").ok().as_deref(),
+            std::thread::available_parallelism().map_or(8, |n| n.get()),
+        )
+    })
+}
+
+/// `avrt.dll`'s MMCSS entry points, resolved at run time: zero static PE
+/// import (ported from `skuza-oss/vodka` `f57e5a41`, GPL-3.0).
+struct AvrtFns {
+    set: unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void,
+    revert: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+}
+
+fn avrt_fns() -> Option<&'static AvrtFns> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    static API: OnceLock<Option<AvrtFns>> = OnceLock::new();
+    API.get_or_init(|| {
+        let name: Vec<u16> = "avrt.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated library name; a module loaded here stays
+        // loaded for the life of the process.
+        unsafe {
+            let module = LoadLibraryW(name.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            type Procedure = unsafe extern "system" fn() -> isize;
+            let set = GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast())
+                .map(|p| std::mem::transmute::<Procedure, unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void>(p))?;
+            let revert = GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast())
+                .map(|p| std::mem::transmute::<Procedure, unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>(p))?;
+            Some(AvrtFns { set, revert })
+        }
+    })
+    .as_ref()
+}
+
+/// Holds an MMCSS task registration for the thread it lives on, and reverts
+/// it on drop; `None` when only `THREAD_PRIORITY_ABOVE_NORMAL` was set.
+struct MmcssGuard {
+    task_handle: Option<*mut std::ffi::c_void>,
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task_handle.take()
+            && let Some(api) = avrt_fns()
+        {
+            // SAFETY: the handle came from `AvSetMmThreadCharacteristicsW`
+            // on this thread and is reverted once.
+            unsafe { (api.revert)(handle) };
+        }
+    }
+}
+
+/// Raises the calling thread to MMCSS "Games" when available, else to
+/// `THREAD_PRIORITY_ABOVE_NORMAL`: relay/land never drop below normal
+/// workers even with MMCSS off (ported from `skuza-oss/vodka` `f57e5a41`,
+/// GPL-3.0).
+fn boost_mmcss_games() -> MmcssGuard {
+    let use_mmcss = mmcss_relay();
+    tracing::info!(mmcss = use_mmcss && !on_wine(), "relay/land priority (LARP_MMCSS_RELAY)");
+    if use_mmcss && !on_wine() {
+        if let Some(api) = avrt_fns() {
+            let mut task_index = 0u32;
+            // SAFETY: a NUL-terminated task name and a live out-parameter.
+            let handle = unsafe { (api.set)(windows::core::w!("Games").as_ptr(), &mut task_index) };
+            if !handle.is_null() {
+                tracing::info!(task_index, "relay/land registered with MMCSS \"Games\"");
+                return MmcssGuard {
+                    task_handle: Some(handle),
+                };
+            }
+        }
+    }
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    MmcssGuard { task_handle: None }
+}
+
+#[cfg(test)]
+mod mmcss_tests {
+    use super::parse_mmcss_relay;
+
+    #[test]
+    fn mmcss_relay_env_parsing() {
+        for on in ["1", "on", "true", " ON ", "True"] {
+            assert!(parse_mmcss_relay(Some(on), 8), "{on:?} forces MMCSS on");
+        }
+        for off in ["0", "off", "false", " OFF ", "False"] {
+            assert!(!parse_mmcss_relay(Some(off), 16), "{off:?} disables MMCSS");
+        }
+        // Unset/unknown auto-enables only above 12 logical processors.
+        for auto in [None, Some(""), Some("auto"), Some("junk")] {
+            assert!(!parse_mmcss_relay(auto, 8), "{auto:?} on 8 CPUs is off");
+            assert!(!parse_mmcss_relay(auto, 12), "{auto:?} on 12 CPUs is off");
+            assert!(parse_mmcss_relay(auto, 16), "{auto:?} on 16 CPUs is on");
+        }
+    }
+}
+
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
@@ -6929,6 +7053,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 fn lander() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
             let mut line = line();
@@ -7041,6 +7166,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
     };

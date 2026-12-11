@@ -1647,20 +1647,25 @@ fn the_async_fg_pacer_defaults_to_double_buffered_cadence() {
     }
 }
 
-/// The switch's value read: on unless `0`, `off`, `false` or `no`
-/// (case-insensitive, trimmed).
+/// The switch's value read: off unless it says `1`, `on`, `true` or `yes`
+/// (case-insensitive, trimmed). Unset and empty are the synchronous path,
+/// the proven champion default (Cycle 21.1): explicit opt-in only.
 fn async_fg_switch(value: Option<&str>) -> bool {
-    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    let Some(value) = value else { return false };
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
 }
 
 #[cfg(test)]
 #[test]
-fn the_async_switch_is_on_unless_zero_false_off_or_no() {
-    for on in [None, Some(""), Some("1"), Some("on"), Some(" ON "), Some("yes")] {
-        assert!(async_fg_switch(on), "{on:?} leaves it on");
+fn the_async_switch_is_off_unless_explicitly_enabled() {
+    for off in [None, Some(""), Some("   "), Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("0 "), Some("junk")] {
+        assert!(!async_fg_switch(off), "{off:?} leaves it off");
     }
-    for off in [Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("0 ")] {
-        assert!(!async_fg_switch(off), "{off:?} turns it off");
+    for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+        assert!(async_fg_switch(on), "{on:?} turns it on");
     }
 }
 
@@ -3351,11 +3356,38 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
-/// title's present, as before.
+/// the first generated one (`LARP_FG_PACE_MADE`). Off unless it says `1`,
+/// `on`, `true` or `yes` (case-insensitive, trimmed): the proven champion
+/// default is VODKA's direct-interval pacer (Cycle 21.1).
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        let on = parse_pace_from_made(std::env::var("LARP_FG_PACE_MADE").ok().as_deref());
+        tracing::info!(on, "frame generation: pace from GPU anchor fence (LARP_FG_PACE_MADE)");
+        on
+    })
+}
+
+/// The anchor-fence pacing switch's value read: on only for `1`, `on`,
+/// `true` or `yes` (case-insensitive, trimmed); unset, empty and anything
+/// else keep the direct-interval pacer.
+fn parse_pace_from_made(value: Option<&str>) -> bool {
+    let Some(value) = value else { return false };
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn pace_from_made_is_off_unless_explicitly_enabled() {
+    for off in [None, Some(""), Some("   "), Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("junk")] {
+        assert!(!parse_pace_from_made(off), "{off:?} keeps direct-interval pacing");
+    }
+    for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+        assert!(parse_pace_from_made(on), "{on:?} re-enables anchor-fence pacing");
+    }
 }
 
 /// `LARP_FG_EVENT_WAIT` (default on): the pacer waits for the anchor fence's

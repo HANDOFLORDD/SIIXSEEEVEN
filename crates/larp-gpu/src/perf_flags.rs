@@ -13,6 +13,9 @@ pub(crate) const RUNTIME_ONLY: &[&str] = &[
     "LARP_ARENA_KEEP",
     "LARP_STREAM_BUDGET_MODE",
     "LARP_OPT_ASYNC_FG_PACER",
+    "LARP_MMCSS_RELAY",
+    "LARP_OPT_ASYNC_FG",
+    "LARP_FG_PACE_MADE",
 ];
 
 #[inline]
@@ -135,6 +138,9 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_ARENA_KEEP"));
         assert!(RUNTIME_ONLY.contains(&"LARP_STREAM_BUDGET_MODE"));
         assert!(RUNTIME_ONLY.contains(&"LARP_OPT_ASYNC_FG_PACER"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_MMCSS_RELAY"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_OPT_ASYNC_FG"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_FG_PACE_MADE"));
         for var in RUNTIME_ONLY {
             assert!(
                 !larp_shader::SWITCHES.contains(var),

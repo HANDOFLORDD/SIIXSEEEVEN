@@ -24,6 +24,35 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// The spin tail [`sleep_precise`] leaves after its coarse sleep: Windows
+/// `sleep()` overshoots by up to ~1.5 ms, and a short spin closes that gap
+/// on capped 30/40/60 FPS and light scenes (GPL-3.0: ported from
+/// `skuza-oss/vodka` `f57e5a41`).
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// Splits `dur` into the coarse sleep and the spin tail that follows it:
+/// the tail is never longer than [`SPIN_MARGIN`], and the two add up to
+/// `dur` (`0` on both for a zero wait).
+fn sleep_spin_split(dur: Duration) -> (Duration, Duration) {
+    let coarse_sleep = dur.saturating_sub(SPIN_MARGIN);
+    (coarse_sleep, dur - coarse_sleep)
+}
+
+/// Sleeps for `dur`, spinning the last [`SPIN_MARGIN`] so the deadline is
+/// met to within the spin's resolution instead of the timer's.
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    let (coarse_sleep, _spin_tail) = sleep_spin_split(dur);
+    if !coarse_sleep.is_zero() {
+        std::thread::sleep(coarse_sleep);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -154,10 +183,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -208,4 +237,27 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPIN_MARGIN, sleep_spin_split};
+    use std::time::Duration;
+
+    #[test]
+    fn sleep_spin_split_caps_spin_tail_at_1500us() {
+        for (input_us, coarse_us, spin_us) in [
+            (0, 0, 0),
+            (500, 0, 500),
+            (1500, 0, 1500),
+            (1501, 1, 1500),
+            (16_667, 15_167, 1500),
+        ] {
+            let (coarse, spin) = sleep_spin_split(Duration::from_micros(input_us));
+            assert_eq!(coarse, Duration::from_micros(coarse_us), "{input_us} us coarse");
+            assert_eq!(spin, Duration::from_micros(spin_us), "{input_us} us spin");
+            assert!(spin <= SPIN_MARGIN, "{input_us} us spin tail is capped");
+            assert_eq!(coarse + spin, Duration::from_micros(input_us));
+        }
+    }
 }
