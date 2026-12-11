@@ -4,31 +4,37 @@
 
 SIIXSEEEVEN runs an Xbox Series title natively on Windows from files you already own. It is a GPL-3.0 fork of the `larp` compatibility layer with a leaner GPU residency path, a tuned default profile set, a tiny pink in-game HUD, and a launcher that attaches your game, verifies its runtime DLLs and starts it in two clicks.
 
-> **NVIDIA first, honest elsewhere.** v1.0 is built, tuned and verified on NVIDIA RTX cards — **6 GB, 8 GB and 12 GB+**. On AMD and Intel it runs in a clearly labelled untested safe mode (FSR 3.1 upscaling, NVIDIA-only shader paths disabled). Nothing is blocked, but those numbers below are RTX numbers.
+> **NO GAME FILES INCLUDED:** This repository and its releases contain **zero** game executables, game assets, keys, firmware, saves, or proprietary vendor DLLs. You must supply your own legally obtained copy of the game files. SIIXSEEEVEN is an independent GPL-3.0 open-source compatibility fork and is not affiliated with, endorsed by, or sponsored by any game developer, publisher, or hardware vendor.
 
-**This repository contains no game files, no game assets, no saves and no proprietary vendor DLLs.** You supply your own copy of the title. SIIXSEEEVEN is not affiliated with or endorsed by the title's developer or publisher.
+> **NVIDIA first, honest elsewhere.** v1.0 is built, tuned and verified on NVIDIA RTX cards — **6 GB, 8 GB and 12 GB+**. On AMD and Intel it runs in a clearly labelled untested safe mode (FSR 3.1 upscaling, NVIDIA-only shader paths disabled). Nothing is blocked, but the benchmarks below are RTX numbers.
 
 ---
 
-## Headline numbers — RTX 3070 8 GB, 1080p DLSS Quality
+## Honest Benchmarks — RTX 3070 8 GB (`1080p` Output, Series S Profile)
 
-Measured on a Ryzen 7 7800X3D / RTX 3070 8 GB / 32 GB DDR5 machine over 45 gameplay windows (~229 s, 6,714 frames), 1920×1080 output from a 1280×720 render, DLSS Quality, sharpening 0.4, FSR 2× frame generation, Reflex boost, 2700 MB stream budget.
+All three runs were recorded on the same machine (**Ryzen 7 7800X3D / RTX 3070 8 GB / 32 GB DDR5**) driving the same open-world city route with full Hardware Ray Tracing ON. Exact versions and settings are listed so you can judge fairly:
 
-| Metric | Result |
-| --- | ---: |
-| Native median FPS | **29.4 fps** |
-| Displayed FPS with FSR 2× FG | **~58.8 fps** |
-| 1% / 0.1% low | **25.2 / 20.7 fps** |
-| FPS coefficient of variation | **6.0%** |
-| FPS interquartile range | **1.4 fps** |
-| Median frame-to-frame jitter | **0.7 ms** |
-| Host / mip / FG pipeline stalls | **0.0 ms** (0 ms/min) |
-| Frame time p99 | 39.7 ms |
-| Hitches over 250 ms | 0 |
-| GPU busy | 100% |
-| Peak VRAM | **5.3 GB** (5,335 MB peak / 5,319 MB median) |
+- **Stock `larp` (`56e8ad0`)** — original Day-1 upstream baseline before our optimizations: `960×544 → 1920×1080` (**DLSS Performance**, ~78% fewer rendered pixels than Quality), **no Frame Generation**, `--stream-budget 2200` (21 gameplay windows).
+- **VODKA `v0.5.4` (`901ec6ca`)** — warm run (after shader warmup): `1280×720 → 1920×1080` (**DLSS Quality**, sharp `0.4`), **FSR 3.1.6 `2×` FG**, Reflex Boost (17 gameplay windows).
+- **SIIXSEEEVEN `v1.0` (`46c16d97`)** — shipping preset: `1280×720 → 1920×1080` (**DLSS Quality**, sharp `0.4`), **FSR 3.1.6 `2×` FG**, Reflex Boost, `--stream-budget 2700` (45 gameplay windows, ~229 s, 6,714 frames).
 
-Peak residency of **5.3 GB** is roughly **1.6 GB leaner than the VODKA v0.5.4 baseline** this build was tuned against on the same card and route. That headroom is what lets the launcher fit **6 GB RTX cards** through the automatic **6 GB VRAM Shield** profile instead of falling back to system memory.
+| Metric | Stock `larp` (`56e8ad0`) *(544p DLSS Perf, No FG)* | VODKA `v0.5.4` (`901ec6ca`) *(720p DLSS Quality + FSR 2×)* | **SIIXSEEEVEN `v1.0` (`46c16d97`)** *(720p DLSS Quality + FSR 2×)* |
+| --- | ---: | ---: | ---: |
+| **Native Median / Avg FPS** | 28.8 / 29.2 fps | 27.3 / 27.8 fps | **29.4 / 29.3 fps** |
+| **Displayed FPS (with FG)** | 28.8 fps *(no FG)* | ~54.6 fps | **~58.8 fps** |
+| **Heavy Driving Median FPS** *(>= 7.5k draws)* | — | 25.7 fps | **28.8 fps** (+3.1 vs VODKA) |
+| **1% / 0.1% Low FPS** | 21.6 / 7.8 fps | 23.5 / 13.3 fps | **25.2 / 20.7 fps** (+12.9 vs stock, +7.4 vs VODKA) |
+| **FPS Consistency (CV / IQR)** | 12.7% / 2.6 fps | 11.5% / 4.7 fps | **6.0% / 1.4 fps** (3.3× tighter IQR vs VODKA) |
+| **Frame Time p99** | 46.4 ms | 42.5 ms | **39.7 ms** |
+| **Frame-to-Frame Jitter (Med / p95)** | 3.1 / 11.5 ms | **0.7 / 3.2 ms** | **0.7** / 4.6 ms |
+| **Worst Steady-State Spike** | 846.5 ms *(4 pipeline freezes)* | 241.4 ms *(4 spikes >100 ms)* | **72.6 ms** *(0 spikes >52 ms after t=15 s)* |
+| **Hitches > 100 ms / > 250 ms** | 2 / 2 intervals | 4 / 0 intervals | **0 / 0 intervals** |
+| **Host / Mip / FG Stalls** | — | — | **0.0 ms/min** |
+| **Peak Dedicated VRAM** | 5,355 MB *(at 544p)* | 6,902 MB | **5,335 MB** *(5,319 MB med — **-1.57 GB vs VODKA**)* |
+
+### Transparent Summary: Where Each Build Wins
+- **Where SIIXSEEEVEN `v1.0` wins:** Higher native & heavy-driving FPS (**+2.1 / +3.1 fps** vs VODKA `v0.5.4`, and faster than Day-1 stock `56e8ad0` while rendering **+78% more pixels** at 720p Quality vs 544p Performance), much stronger 1% / 0.1% lows (**25.2 / 20.7 fps**), **3.3× tighter FPS IQR** (`1.4` vs `4.7 fps`), zero >100 ms steady-state hitches, zero host/mip/FG stalls, and **~1.57 GB less peak VRAM** (`5.3 GB` vs `6.9 GB`) — which is what lets our automatic **6 GB VRAM Shield** fit 6 GB RTX cards cleanly.
+- **Where VODKA `v0.5.4` wins:** Tighter overall **p95 tail jitter** (**`3.2 ms`** vs our `4.6 ms`, though median jitter is tied at `0.7 ms`), and VODKA already ships built-in Streamline DLSS-G (for RTX 40/50 3×/4×) and Intel XeSS support in its launcher. *(In SIIXSEEEVEN v1.0, `MVFG 3×/4×` is still available in-game via `F10`.)*
 
 ---
 
