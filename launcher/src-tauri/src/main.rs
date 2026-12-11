@@ -72,6 +72,7 @@ fn print_report(report: &str) {
 }
 
 #[cfg(windows)]
+/// Returns 	rue when the launcher already inherits a valid STD_OUTPUT_HANDLE. 
 fn has_console() -> bool {
     use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
     match unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } {
