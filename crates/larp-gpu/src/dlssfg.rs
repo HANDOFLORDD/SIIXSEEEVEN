@@ -1216,6 +1216,8 @@ struct Pictures {
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
+    /// [`Presenting::pictures_slots`] slot these pictures are for.
+    slot: usize,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1272,28 +1274,79 @@ enum Shown {
     Kept,
 }
 
+/// One of the pictures that waits to be shown: when, which picture, the
+/// [`Presenting::pictures_slots`] slot it belongs to, and the frame's
+/// generation (so a frame's own entries can be found again when the card has
+/// made its generated picture).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct WaitingPicture {
+    at: Instant,
+    shown: Shown,
+    slot: usize,
+    generation: u64,
+}
+
 /// Moves what waits by `shift`, the time the anchor's picture took to be
 /// made: everything on the synchronous path (its list makes the picture the
 /// fence is behind); on the async path only the pictures after the first
 /// generated one, which is due the moment the compute list that made it has
-/// run.
-fn shift_waiting(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration, shift_generated: bool) {
-    for (at, shown) in waiting.iter_mut() {
-        if shift_generated || *shown != Shown::Generated(0) {
-            *at += shift;
+/// run. The double-buffered pacer (mode `2`) does not use this: it schedules
+/// each frame's `Kept` from the moment its `Generated(0)` is shown
+/// ([`even_cadence`]).
+fn shift_waiting(waiting: &mut VecDeque<WaitingPicture>, shift: Duration, shift_generated: bool) {
+    for w in waiting.iter_mut() {
+        if shift_generated || w.shown != Shown::Generated(0) {
+            w.at += shift;
         }
     }
 }
 
+/// The even-cadence deadlines of a frame the card made at `made_at`: its
+/// first generated picture now, the title's own picture a step after it.
+/// Cycle 21 (`LARP_OPT_ASYNC_FG_PACER=2`): `Kept` at `made_at + step`, not at
+/// `present + step + shift` (the `11 ms -> 23 ms -> 11 ms` sawtooth).
+fn even_cadence(made_at: Instant, step: Duration) -> (Instant, Instant) {
+    (made_at, made_at + step)
+}
+
+/// Whether `w` may be shown now even though an anchor is pending: a due
+/// picture other than the anchored frame's own first generated picture. A
+/// previous frame's `Kept` must never wait behind this frame's fence (the
+/// pacer's `min(wait_cap, front_due - now)` timeout, below).
+fn due_before_anchor(w: &WaitingPicture, now: Instant, anchored_generation: Option<u64>) -> bool {
+    if w.at > now {
+        return false;
+    }
+    !(w.shown == Shown::Generated(0) && anchored_generation == Some(w.generation))
+}
+
+/// Removes and returns the waiting pictures of `slot`, leaving the other
+/// slot's in place and in order (Cycle 21's double-buffered pacer: the slot
+/// two frames old is flushed, the frame just presented keeps its midpoint).
+fn take_slot(waiting: &mut VecDeque<WaitingPicture>, slot: usize) -> VecDeque<WaitingPicture> {
+    let mut taken = VecDeque::new();
+    waiting.retain(|w| {
+        if w.slot == slot {
+            taken.push_back(*w);
+            false
+        } else {
+            true
+        }
+    });
+    taken
+}
+
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
-fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
+fn take_due(waiting: &mut VecDeque<WaitingPicture>, now: Instant) -> Option<(WaitingPicture, u64)> {
     let mut skipped = 0;
-    while let Some(&(at, shown)) = waiting.front() {
-        if at > now { break; }
+    while let Some(w) = waiting.front().copied() {
+        if w.at > now {
+            break;
+        }
         waiting.pop_front();
-        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
-            return Some((shown, skipped));
+        if w.shown == Shown::Kept || waiting.front().is_none_or(|next| next.at > now) {
+            return Some((w, skipped));
         }
         skipped += 1;
     }
@@ -1305,17 +1358,20 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
 fn late_pacer_skips_only_superseded_generated_pictures() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    let batch = || VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
+    let wp = |ms: u64, shown| WaitingPicture { at: at(ms), shown, slot: 0, generation: 0 };
+    let batch = || {
+        VecDeque::from([wp(8, Shown::Generated(1)), wp(16, Shown::Generated(2)), wp(24, Shown::Kept)])
+    };
     let mut q = batch();
     assert!(take_due(&mut q, at(7)).is_none());
     for (ms, want) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
-        assert!(take_due(&mut q, at(ms)) == Some((want, 0)));
+        assert_eq!(take_due(&mut q, at(ms)).map(|(w, n)| (w.shown, n)), Some((want, 0)));
     }
     let mut q = batch();
-    assert!(take_due(&mut q, at(17)) == Some((Shown::Generated(2), 1)));
-    assert!(take_due(&mut q, at(24)) == Some((Shown::Kept, 0)));
+    assert_eq!(take_due(&mut q, at(17)).map(|(w, n)| (w.shown, n)), Some((Shown::Generated(2), 1)));
+    assert_eq!(take_due(&mut q, at(24)).map(|(w, n)| (w.shown, n)), Some((Shown::Kept, 0)));
     let mut q = batch();
-    assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
+    assert_eq!(take_due(&mut q, at(40)).map(|(w, n)| (w.shown, n)), Some((Shown::Kept, 2)));
     assert!(q.is_empty());
 }
 
@@ -1325,21 +1381,77 @@ fn an_async_anchors_wait_leaves_the_generated_picture_due() {
     let t = Instant::now();
     let step = Duration::from_millis(8);
     let shift = Duration::from_micros(1500);
+    let wp = |at: Instant, shown| WaitingPicture { at, shown, slot: 0, generation: 0 };
     // (the async path's two: the generated picture due now, the title's own a
     // step after the present)
-    let mut q = VecDeque::from([(t, Shown::Generated(0)), (t + step, Shown::Kept)]);
+    let mut q = VecDeque::from([wp(t, Shown::Generated(0)), wp(t + step, Shown::Kept)]);
     shift_waiting(&mut q, shift, false);
-    assert_eq!(q[0], (t, Shown::Generated(0)));
-    assert_eq!(q[1], (t + step + shift, Shown::Kept));
+    assert_eq!(q[0].at, t);
+    assert_eq!(q[1].at, t + step + shift);
     // (the synchronous path moves both: its list made the picture)
-    let mut q = VecDeque::from([(t, Shown::Generated(0)), (t + step, Shown::Kept)]);
+    let mut q = VecDeque::from([wp(t, Shown::Generated(0)), wp(t + step, Shown::Kept)]);
     shift_waiting(&mut q, shift, true);
-    assert_eq!(q[0], (t + shift, Shown::Generated(0)));
-    assert_eq!(q[1], (t + step + shift, Shown::Kept));
+    assert_eq!(q[0].at, t + shift);
+    assert_eq!(q[1].at, t + step + shift);
     // (`each` is the frames generated to one of the title's, not what waits:
     // at 2x the cap is half the interval less a millisecond, so `Kept` stays
     // ahead of the next present)
     assert_eq!(anchor_wait_cap(Duration::from_millis(16), 1), Duration::from_millis(7));
+}
+
+/// Cycle 21's even-cadence midpoint: a generation the card made at
+/// `t0 + 22 ms`, of a 34 ms interval, shows its generated picture at
+/// `22 ms` and the title's own at `39 ms` -- a step after it, NOT the
+/// legacy `17 + 16 = 33 ms` (then `23 ms` to the next generated picture:
+/// the 2:1 sawtooth).
+#[cfg(test)]
+#[test]
+fn the_double_buffered_pacer_keeps_an_even_step_from_made() {
+    let t0 = Instant::now();
+    let interval = Duration::from_millis(34);
+    let step = interval / 2;
+    let made_at = t0 + Duration::from_millis(22);
+    let (generated, kept) = even_cadence(made_at, step);
+    assert_eq!(generated, made_at, "Generated(0) is due the moment the card made it");
+    assert_eq!(kept, made_at + Duration::from_millis(17), "Kept is a step after it");
+    assert_eq!(kept, t0 + Duration::from_millis(39), "39 ms, not the legacy 33 ms");
+    // ...and the next frame's generated picture is a step after that, not 23 ms.
+    assert_eq!(kept + step, t0 + Duration::from_millis(56));
+}
+
+/// A previous frame's `Kept` at `39 ms` is shown on time while this frame's
+/// `Generated(0)` anchor still waits for `56 ms`.
+#[cfg(test)]
+#[test]
+fn a_previous_frames_kept_is_not_held_behind_the_next_frames_anchor() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let kept = WaitingPicture { at: at(39), shown: Shown::Kept, slot: 0, generation: 1 };
+    let next_generated = WaitingPicture { at: at(34), shown: Shown::Generated(0), slot: 1, generation: 2 };
+    assert!(due_before_anchor(&kept, at(39), Some(2)), "the previous frame's Kept is due and free");
+    assert!(!due_before_anchor(&next_generated, at(39), Some(2)), "the anchored Generated(0) waits");
+    assert!(due_before_anchor(&next_generated, at(56), None), "once the anchor is done it is due");
+}
+
+/// `catch_up_slot` takes only the reused slot's entries, leaving the frame
+/// just presented in the other slot to show at its midpoint.
+#[cfg(test)]
+#[test]
+fn catch_up_slot_takes_only_the_reused_slot() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut q = VecDeque::from([
+        WaitingPicture { at: at(22), shown: Shown::Generated(0), slot: 0, generation: 1 },
+        WaitingPicture { at: at(39), shown: Shown::Kept, slot: 0, generation: 1 },
+        WaitingPicture { at: at(56), shown: Shown::Generated(0), slot: 1, generation: 2 },
+        WaitingPicture { at: at(73), shown: Shown::Kept, slot: 1, generation: 2 },
+    ]);
+    let stale = take_slot(&mut q, 1);
+    assert_eq!(stale.len(), 2, "the reused slot's two entries");
+    assert!(stale.iter().all(|w| w.slot == 1));
+    assert_eq!(q.len(), 2);
+    assert!(q.iter().all(|w| w.slot == 0), "the other slot's Kept is preserved");
+    assert_eq!(q[1].at, at(39), "and keeps its exact midpoint");
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1379,14 +1491,21 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    pictures: Option<Arc<Pictures>>,
+    pictures_slots: [Option<Arc<Pictures>>; 2],
+    /// The slot the next async frame makes its pictures in
+    /// (`LARP_OPT_ASYNC_FG_PACER=2`); slot `0` on the synchronous path and
+    /// the legacy pacer, so neither allocates the second slot's textures.
+    picture_slot: usize,
+    /// Counts the title's presented frames: a queued picture says which
+    /// makes it (the pacer finds a frame's entries again by it).
+    generation: u64,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    waiting: VecDeque<WaitingPicture>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1427,7 +1546,9 @@ struct Presenting {
     /// Pictures (and the colour without the interface) an async pass read and
     /// left in compute states, which the Direct queue must put back to
     /// `PICTURE_REST` / `COPY_DEST` once its fence has reached the value.
-    async_pending: Option<AsyncPending>,
+    /// One for each slot in flight (at most two with the double-buffered
+    /// pacer; the hudless ring has four textures, so two are never starved).
+    async_pending: Vec<AsyncPending>,
 }
 
 /// The first generated picture's fence and the present it was queued at; and
@@ -1441,6 +1562,8 @@ struct Anchor {
     /// the wait. The async path's compute list makes it: `Generated(0)` is
     /// due the moment it passes, and only `Kept` shifts.
     shift_generated: bool,
+    /// The frame whose entries this anchor gates (the pacer finds them by it).
+    generation: u64,
 }
 
 /// An async FSR pass that has run and left the pictures it read in compute
@@ -1449,6 +1572,9 @@ struct AsyncPending {
     /// The async fence's value behind the pass.
     fence_value: u64,
     pictures: Arc<Pictures>,
+    /// The slot of [`Presenting::pictures_slots`] the pass wrote: a frame
+    /// reusing the slot puts this back before it writes the textures again.
+    slot: usize,
     /// The colour without the interface, held out of `crate::hudless`'s ring
     /// until the Direct restore has run.
     hudless: Option<(ID3D12Resource, crate::hudless::InFlightGuard)>,
@@ -1472,10 +1598,53 @@ static WAITING: Condvar = Condvar::new();
 fn async_fg_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = async_fg_switch(std::env::var("LARP_OPT_ASYNC_FG").ok().as_deref());
-        tracing::info!(on, "frame generation: FSR 3.1 runs on a dedicated async compute queue (LARP_OPT_ASYNC_FG)");
+        let pacer = async_fg_pacer_mode();
+        let on = async_fg_switch(std::env::var("LARP_OPT_ASYNC_FG").ok().as_deref()) && pacer != 0;
+        tracing::info!(
+            on,
+            pacer,
+            "frame generation: FSR 3.1 runs on a dedicated async compute queue (LARP_OPT_ASYNC_FG, \
+             LARP_OPT_ASYNC_FG_PACER)"
+        );
         on
     })
+}
+
+/// `LARP_OPT_ASYNC_FG_PACER`: `2` (the default) the double-buffered
+/// even-cadence pacer (Cycle 21), `1` the legacy single-slot pacer of Cycle
+/// 18.5 (exact `45a21d62` behavior for A/B), `0` disables the async compute
+/// offload (the synchronous FG path, as `LARP_OPT_ASYNC_FG=0`).
+fn async_fg_pacer_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_async_fg_pacer(std::env::var("LARP_OPT_ASYNC_FG_PACER").ok().as_deref()))
+}
+
+/// The pacer mode a value names: `2` unless it says otherwise (unset, empty
+/// and unreadable all keep the default), `1` for the legacy pacer, `0` for
+/// the synchronous path.
+fn parse_async_fg_pacer(value: Option<&str>) -> u8 {
+    let Some(value) = value else { return 2 };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => 2,
+        "0" | "off" | "false" | "no" | "sync" => 0,
+        "1" | "legacy" | "single" => 1,
+        "2" | "on" | "true" | "yes" | "double" => 2,
+        _ => 2,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_async_fg_pacer_defaults_to_double_buffered_cadence() {
+    for default in [None, Some(""), Some("   "), Some("2"), Some("on"), Some("true"), Some("double"), Some("junk")] {
+        assert_eq!(parse_async_fg_pacer(default), 2, "{default:?} is the new default");
+    }
+    for legacy in ["1", " 1 ", "legacy", "single", "LEGACY"] {
+        assert_eq!(parse_async_fg_pacer(Some(legacy)), 1, "{legacy:?} is the legacy pacer");
+    }
+    for off in ["0", "off", "OFF", "false", "no", "sync", " 0 "] {
+        assert_eq!(parse_async_fg_pacer(Some(off)), 0, "{off:?} disables async FG");
+    }
 }
 
 /// The switch's value read: on unless `0`, `off`, `false` or `no`
@@ -1558,7 +1727,9 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
-            pictures: None,
+            pictures_slots: [None, None],
+            picture_slot: 0,
+            generation: 0,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1578,7 +1749,7 @@ impl Presenting {
             async_sent: 0,
             async_lists: Vec::new(),
             async_retiring: Vec::new(),
-            async_pending: None,
+            async_pending: Vec::new(),
         })
     }
 
@@ -1757,10 +1928,19 @@ impl Presenting {
     }
 
     /// Puts the pictures an async pass left in compute states back to rest on
-    /// the Direct queue, if no show has taken that restore: before frame
-    /// generation stops, is resized, or catches up with its pictures.
+    /// the Direct queue (every slot: generation stopped, resized, or caught
+    /// up with its pictures).
     fn flush_async_restore(&mut self, host: &Host) {
-        let Some(pending) = self.async_pending.take() else { return };
+        let pending = std::mem::take(&mut self.async_pending);
+        for one in pending {
+            self.flush_pending(host, one);
+        }
+    }
+
+    /// Puts one async pass's pictures back to rest, and either retires them
+    /// behind the restore list or leaves them to the async fence when no list
+    /// of ours ran.
+    fn flush_pending(&mut self, host: &Host, pending: AsyncPending) {
         if let Some(fence) = self.async_fence.clone()
             // SAFETY: our fence.
             && unsafe { fence.GetCompletedValue() } < pending.fence_value
@@ -1859,9 +2039,11 @@ impl Presenting {
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// list of ours, with the planes over it, then presented. `slot` names
+    /// the [`Presenting::pictures_slots`] entry the picture belongs to.
+    fn show(&mut self, host: &Host, shown: Shown, slot: usize) {
+        let Some(pictures) = self.pictures_slots.get(slot).and_then(|p| p.clone()) else { return };
+        debug_assert_eq!(pictures.slot, slot, "the slot's pictures must name the slot");
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1882,7 +2064,11 @@ impl Presenting {
         // The pictures an async pass left in compute states: the Direct queue
         // waits for it (the card, not the CPU) where it has not finished, and
         // this list puts them back to rest before it reads one.
-        let restoring = self.async_pending.take();
+        let restoring = self
+            .async_pending
+            .iter()
+            .position(|p| p.slot == slot)
+            .map(|i| self.async_pending.remove(i));
         if let Some(pending) = &restoring
             && let Some(fence) = &self.async_fence
             // SAFETY: our fence.
@@ -1971,19 +2157,68 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
-            match shown {
+        for w in waiting {
+            match w.shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, w.slot);
                 }
             }
         }
         // An async pass no show took (nothing still waited of its frame).
         self.flush_async_restore(host);
+    }
+
+    /// The double-buffered pacer's catch-up: flushes ONLY the slot about to
+    /// be reused (its entries are two frames old), leaving the frame just
+    /// presented in the other slot to show at its exact `made_at + step`
+    /// midpoint.
+    fn catch_up_slot(&mut self, host: &Host, slot: usize) {
+        let stale = take_slot(&mut self.waiting, slot);
+        for w in stale {
+            match w.shown {
+                Shown::Generated(_) => {
+                    DROPPED.fetch_add(1, Relaxed);
+                }
+                Shown::Kept => {
+                    LATE.fetch_add(1, Relaxed);
+                    self.show(host, Shown::Kept, slot);
+                }
+            }
+        }
+        // A pass still in flight for this slot must put its textures back
+        // before the slot is written again.
+        if let Some(i) = self.async_pending.iter().position(|p| p.slot == slot) {
+            let pending = self.async_pending.remove(i);
+            self.flush_pending(host, pending);
+        }
+    }
+
+    /// The next presented frame's number.
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Queues a picture in time order: the pacer takes the earliest due one,
+    /// and a later frame's `Generated(0)` may fall between an earlier frame's
+    /// `Kept` and its own (`catch_up_slot` leaves that `Kept` in place).
+    fn push_waiting(&mut self, w: WaitingPicture) {
+        let at = self.waiting.iter().position(|e| e.at > w.at).unwrap_or(self.waiting.len());
+        self.waiting.insert(at, w);
+    }
+
+    /// Re-orders what waits after an anchor moved some deadlines (Cycle 21's
+    /// even-cadence rewrite).
+    fn sort_waiting(&mut self) {
+        if self.waiting.len() > 1 {
+            let mut v: Vec<WaitingPicture> = self.waiting.drain(..).collect();
+            v.sort_by_key(|w| w.at);
+            self.waiting.extend(v);
+        }
     }
 
     /// Waits until every list of ours has run, on either queue (bounded: a
@@ -2003,12 +2238,21 @@ impl Presenting {
     }
 
     /// Our pictures for a frame of this size and format, with `count`
-    /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    /// generated ones, in slot `slot` of [`Presenting::pictures_slots`], and
+    /// our copies for the planes `over` it.
+    fn pictures_for(
+        &mut self,
+        slot: usize,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+        if let Some(p) = self.pictures_slots[slot]
+            .as_ref()
+            .filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
             return Some(p.clone());
         }
@@ -2036,8 +2280,8 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for, slot });
+        if let Some(old) = self.pictures_slots[slot].replace(made.clone()) {
             self.retire(Box::new(old));
         }
         Some(made)
@@ -2566,8 +2810,20 @@ pub(crate) fn present(
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    // FSR's generation on the compute queue of its own (`LARP_OPT_ASYNC_FG`):
+    // this list copies and prepares what it reads, and the compute list made
+    // after it runs concurrently with the title's next frame.
+    let async_fsr = use_async_fsr(generator);
+    let even_cadence_mode = async_fsr && async_fg_pacer_mode() >= 2;
+    if even_cadence_mode {
+        // Cycle 21: leave the frame just presented in the other slot to show
+        // at its exact `made_at + step` midpoint. Only the slot this frame
+        // reuses (two frames old) is flushed, when its pictures are taken
+        // (`p.catch_up_slot`).
+    } else {
+        // What still waits is shown in the window as it was when it was made.
+        p.catch_up(host);
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2640,7 +2896,20 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let slot = if even_cadence_mode {
+        let reuse = p.picture_slot;
+        // (Its entries are two frames old: flush them while the other
+        // slot's pending `Kept` keeps its exact midpoint.)
+        p.catch_up_slot(host, reuse);
+        p.picture_slot = 1 - reuse;
+        reuse
+    } else {
+        // The legacy pacer and the synchronous path keep one slot: no
+        // second set of textures is allocated.
+        p.picture_slot = 0;
+        0
+    };
+    let Some(pictures) = p.pictures_for(slot, size, format, each as usize, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2650,10 +2919,6 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    // FSR's generation on the compute queue of its own (`LARP_OPT_ASYNC_FG`):
-    // this list copies and prepares what it reads, and the compute list made
-    // after it runs concurrently with the title's next frame.
-    let async_fsr = use_async_fsr(generator);
     // Whether this list moved the generated picture and the colour without
     // the interface for a generation (as the async path leaves them).
     let mut prepared = false;
@@ -2910,7 +3175,8 @@ pub(crate) fn present(
         }
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.anchor = None;
+        p.show(host, Shown::Kept, slot);
         return true;
     }
     if async_fsr {
@@ -2970,8 +3236,9 @@ pub(crate) fn present(
             p.failures += 1;
             p.anew = true;
             p.earlier = None;
+            p.anchor = None;
             p.restore_prepared(host, &pictures, hudless.as_ref(), prepared);
-            p.show(host, Shown::Kept);
+            p.show(host, Shown::Kept, slot);
             return true;
         }
         let value = p.async_sent;
@@ -2983,20 +3250,43 @@ pub(crate) fn present(
             Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())),
         ));
         let in_flight = hudless.as_ref().map(|t| (t.clone(), crate::hudless::mark_in_flight(t)));
-        p.async_pending = Some(AsyncPending { fence_value: value, pictures: pictures.clone(), hudless: in_flight });
+        p.async_pending.push(AsyncPending {
+            fence_value: value,
+            pictures: pictures.clone(),
+            slot,
+            hudless: in_flight,
+        });
         p.failures = 0;
         p.anew = false;
         p.earlier = Some(view);
         RESETS.fetch_add(u64::from(reset), Relaxed);
         GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
         // The generated picture is due the moment the compute list has run;
-        // the title's own picture a step after the present, moved by the wait
-        // where the generation took longer.
+        // the title's own picture a step after the present (moved by the wait
+        // where the generation took longer) -- or, in the double-buffered
+        // even-cadence mode, a step after the generated picture is shown
+        // (`pacer`).
         let step = p.interval / (each + 1);
-        p.waiting.push_back((now, Shown::Generated(0)));
-        p.waiting.push_back((now + step, Shown::Kept));
-        if let (true, Some(fence)) = (pace_from_made(), p.async_fence.clone()) {
-            p.anchor = Some(Anchor { fence, value, since: now, shift_generated: false });
+        let generation = p.next_generation();
+        p.push_waiting(WaitingPicture { at: now, shown: Shown::Generated(0), slot, generation });
+        p.push_waiting(WaitingPicture { at: now + step, shown: Shown::Kept, slot, generation });
+        if pace_from_made()
+            && let Some(fence) = p.async_fence.clone()
+        {
+            if even_cadence_mode && let Some(old) = p.anchor.take() {
+                // (The previous frame's generation did not finish before this
+                // present: let its pictures be shown now, its own kept a step
+                // after. `show` still waits on its fence on the card.)
+                let released = Instant::now();
+                for w in p.waiting.iter_mut().filter(|w| w.generation == old.generation) {
+                    w.at = match w.shown {
+                        Shown::Generated(0) => released,
+                        Shown::Kept => released + step,
+                        _ => w.at,
+                    };
+                }
+            }
+            p.anchor = Some(Anchor { fence, value, since: now, shift_generated: false, generation });
         }
         drop(presenting);
         WAITING.notify_one();
@@ -3013,14 +3303,26 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some(Anchor { fence: p.fence.clone(), value: p.sent, since: now, shift_generated: true });
+    p.show(host, Shown::Generated(0), slot);
     let step = p.interval / (each + 1);
+    let generation = p.next_generation();
+    // The steps start when the card has made that picture (`pacer`).
+    p.anchor = pace_from_made().then_some(Anchor {
+        fence: p.fence.clone(),
+        value: p.sent,
+        since: now,
+        shift_generated: true,
+        generation,
+    });
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.push_waiting(WaitingPicture {
+            at: now + step * k,
+            shown: Shown::Generated(k as usize),
+            slot,
+            generation,
+        });
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.push_waiting(WaitingPicture { at: now + step * each, shown: Shown::Kept, slot, generation });
     drop(presenting);
     WAITING.notify_one();
     // (The pacer may be waiting on the fence's event, not on `WAITING`.)
@@ -3194,6 +3496,29 @@ fn pacer() {
         if let Some(p) = presenting.as_mut() {
             p.land();
         }
+        // A due picture that is not the anchored generation's own first
+        // generated one is shown before any wait: a previous frame's `Kept`
+        // must never be held behind this frame's async fence (Cycle 21's
+        // even-cadence pacer). The anchored `Generated(0)` still waits for
+        // its fence, below.
+        let mut shown_due = false;
+        if let Some(p) = presenting.as_mut() {
+            let now = Instant::now();
+            let anchored = p.anchor.as_ref().map(|a| a.generation);
+            if p.waiting.front().is_some_and(|w| due_before_anchor(w, now, anchored))
+                && let Some((w, skipped)) = take_due(&mut p.waiting, now)
+            {
+                if skipped != 0 {
+                    DROPPED.fetch_add(skipped, Relaxed);
+                }
+                let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                p.show(host, w.shown, w.slot);
+                shown_due = true;
+            }
+        }
+        if shown_due {
+            continue;
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Waited for by the
@@ -3220,46 +3545,76 @@ fn pacer() {
             } else {
                 async_anchor_wait_cap(p.interval)
             };
-            Some((a.value, a.since, wait_cap, shift_cap, a.fence.clone(), a.shift_generated))
+            let step = p.interval / (each + 1);
+            Some((
+                a.value,
+                a.since,
+                wait_cap,
+                shift_cap,
+                a.fence.clone(),
+                a.shift_generated,
+                a.generation,
+                step,
+                p.waiting.front().copied(),
+            ))
         });
-        if let Some((value, since, wait_cap, shift_cap, fence, shift_generated)) = anchor {
+        if let Some((value, since, wait_cap, shift_cap, fence, shift_generated, generation, step, front)) = anchor {
             // SAFETY: our fence.
             let made = unsafe { fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
             if made || took >= wait_cap {
                 if let Some(p) = presenting.as_mut() {
                     p.anchor = None;
-                    let shift = took.min(shift_cap);
-                    shift_waiting(&mut p.waiting, shift, shift_generated);
+                    if !shift_generated && async_fg_pacer_mode() >= 2 {
+                        // Cycle 21: the generated picture now, the title's own
+                        // a full step after it (`made_at + step`), whatever the
+                        // generation took. NOT `present + step + min(took,
+                        // shift_cap)`: that 11/23 ms sawtooth is what this
+                        // fixes.
+                        let made_at = Instant::now();
+                        let (generated_at, kept_at) = even_cadence(made_at, step);
+                        for w in p.waiting.iter_mut().filter(|w| w.generation == generation) {
+                            w.at = match w.shown {
+                                Shown::Generated(0) => generated_at,
+                                Shown::Kept => kept_at,
+                                _ => w.at,
+                            };
+                        }
+                        p.sort_waiting();
+                    } else {
+                        let shift = took.min(shift_cap);
+                        shift_waiting(&mut p.waiting, shift, shift_generated);
+                    }
                 }
-            } else if pace_event_wait()
-                && let Some(events) = AnchorWake::get()
-            {
-                // The wait is the pacer's own, outside `PRESENTING`: nothing
-                // in a present can block on it, and it ends on the fence's
-                // event or on a present's wake, both within the cap.
-                let wait = wait_cap.saturating_sub(took).max(Duration::from_millis(1));
-                drop(presenting);
-                let waited = crate::spiketrace::enabled().then(Instant::now);
-                events.wait(&fence, value, wait);
-                if let Some(started) = waited {
-                    crate::spiketrace::record_fg_wait_us(started.elapsed().as_micros() as u64);
-                }
-                presenting = held(&PRESENTING);
-                continue;
             } else {
-                let waited = crate::spiketrace::enabled().then(Instant::now);
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                if let Some(started) = waited {
-                    crate::spiketrace::record_fg_wait_us(started.elapsed().as_micros() as u64);
+                // Wait no longer than the next due picture that is not the
+                // anchored generation's own `Generated(0)`: a previous
+                // frame's `Kept` is shown on its time, not after this
+                // frame's fence.
+                let mut wait = wait_cap.saturating_sub(took).max(Duration::from_millis(1));
+                if let Some(w) = front
+                    && !(w.shown == Shown::Generated(0) && w.generation == generation)
+                {
+                    let until = w.at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+                    wait = wait.min(until);
+                }
+                // The wait is the pacer's own, outside `PRESENTING`: nothing
+                // in a present can block on it. It is NOT the main thread's
+                // `[SPIKE]` FG Wait (only `present()`'s lock wait is), so it
+                // is not recorded as one.
+                if pace_event_wait()
+                    && let Some(events) = AnchorWake::get()
+                {
+                    drop(presenting);
+                    events.wait(&fence, value, wait);
+                    presenting = held(&PRESENTING);
+                } else {
+                    presenting = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
                 }
                 continue;
             }
         }
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|w| w.at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -3268,11 +3623,11 @@ fn pacer() {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                        && let Some((w, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, w.shown, w.slot);
                     }
                     presenting
                 }

@@ -203,6 +203,49 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BudgetMode {
+    /// Scale only the large category budgets; leave the native total pool.
+    Categories,
+    /// `45a21d62`'s behavior: the total pool becomes `asked`.
+    Legacy,
+}
+
+/// `LARP_STREAM_BUDGET_MODE`: `categories` (the default) or `legacy`;
+/// anything else reads as the default.
+fn parse_stream_budget_mode(value: Option<&str>) -> BudgetMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "legacy" => BudgetMode::Legacy,
+        _ => BudgetMode::Categories,
+    }
+}
+
+fn stream_budget_mode() -> BudgetMode {
+    parse_stream_budget_mode(std::env::var("LARP_STREAM_BUDGET_MODE").ok().as_deref())
+}
+
+/// Categories at or under this stay the title's (capped at `asked`): the
+/// 1/8/16 MB map/UI/misc pools. Lowering them with the total pool left the
+/// map screen waiting on its loading screen forever at 2000 MB
+/// (`45a21d62:pager.rs:275`).
+const SMALL_CATEGORY: u64 = 16 << 20;
+
+/// The `categories` mode's budget for one category: a large streaming pool
+/// (`category > 16 MiB`, the big texture/geometry ones) scaled by
+/// `asked / own` down to 64 KiB; a small one kept (capped at `asked`) so the
+/// map screen never hangs.
+///
+/// GPL-3.0: the proportional `scale_categories` idea is adapted from
+/// `skuza-oss/vodka` (`crates/larp-gpu/src/pager.rs`), with the small-pool
+/// exemption this tree proved necessary.
+fn scaled_category_budget(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= SMALL_CATEGORY {
+        category.min(asked)
+    } else {
+        (((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF).min(asked)
+    }
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
@@ -217,8 +260,14 @@ fn budget_from(from: u8) -> &'static str {
 /// console needs the title to stream less, and the budgets are the title's
 /// own means for that: its fit lowers the level caps of the lowest
 /// priority owners of a category that is over its budget, and a hand-out
-/// past the pool's is refused. Lowering the pool's alone would refuse
-/// loads without telling the fit what to thin, hence the categories.
+/// past the pool's is refused. Lowering the pool's alone refuses the loads
+/// without telling the fit what to thin, hence the categories.
+///
+/// Cycle 21 (`LARP_STREAM_BUDGET_MODE=categories`, the default) leaves the
+/// native total pool intact and scales only the large categories: the
+/// title then thins them as it streams instead of refusing every map
+/// (`8.98M -- 14.71M` refusals a minute at `45a21d62`). `legacy` restores
+/// the old lowering whole.
 ///
 /// Called from [`open`]: the title's init calls the pager's init right
 /// after it has set the budgets and has read the pool's for nothing but
@@ -248,6 +297,7 @@ fn lower_budget() {
         );
         return;
     }
+    let mode = stream_budget_mode();
     let scale = std::env::var("LARP_STREAM_CATEGORIES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("scale"));
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -257,39 +307,120 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = category_budget(c[0], asked, own, scale);
+            c[1] = match mode {
+                BudgetMode::Categories => scaled_category_budget(c[0], asked, own),
+                BudgetMode::Legacy => category_budget(c[0], asked, own, scale),
+            };
             if c[1] != c[0] {
                 at.write_volatile(c[1]);
             }
         }
     }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    match mode {
+        BudgetMode::Categories => tracing::info!(
+            "streamed memory: mode=categories (LARP_STREAM_BUDGET_MODE); native total pool stays {} MB, category target {} MB ({}), category budgets from {} MB to {} MB (small <=16 MB preserved)",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        ),
+        BudgetMode::Legacy => {
+            // SAFETY: the title's pool budget, as above.
+            unsafe { (t.budget as *mut u64).write_volatile(asked) };
+            BUDGET_FROM.store(from, Relaxed);
+            tracing::info!(
+                "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+                own >> 20,
+                asked >> 20,
+                source,
+                mb(0),
+                mb(1)
+            );
+        }
+    }
 }
 
 /// One of the title's category budgets (`category`) once the pool's goes
-/// from `own` to `asked` ([`lower_budget`]). By default a category keeps
-/// the title's budget, capped at the new pool budget: lowering the small
-/// categories with the pool (1 to 16 MB at the title's) left the map
-/// screen waiting on its loading screen forever at 2000 MB. `scale`
-/// (`LARP_STREAM_CATEGORIES=scale`) lowers each by the pool's ratio, as
-/// before, a multiple of 64 KiB.
+/// from `own` to `asked` ([`lower_budget`], `legacy` mode). By default a
+/// category keeps the title's budget, capped at the new pool budget:
+/// lowering the small categories with the pool (1 to 16 MB at the title's)
+/// left the map screen waiting on its loading screen forever at 2000 MB.
+/// `scale` (`LARP_STREAM_CATEGORIES=scale`) lowers each by the pool's
+/// ratio, as before, a multiple of 64 KiB.
 fn category_budget(category: u64, asked: u64, own: u64, scale: bool) -> u64 {
     if scale {
         ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
     } else {
         category.min(asked)
     }
+}
+
+/// The most `LARP_ARENA_KEEP` honours (1 GiB): past it a process holding
+/// this much committed arena memory is not a small-card default.
+const MOST_ARENA_KEEP_MB: u64 = 1024;
+
+/// The auto-safe committed-page retention for a host with `total_ram`
+/// bytes: 256 MB on 24 GiB and up (this PC's 32 GB), 128 MB on 16-23 GiB,
+/// none under 16 GiB (a low-RAM host keeps its pages for itself).
+///
+/// GPL-3.0: `LARP_ARENA_KEEP` is ported from `skuza-oss/vodka` `682324b9`
+/// (Bandaid Tier 1: committed arena page retention), with this RAM-tier
+/// auto-default added so no configuration is needed on the benchmark PC.
+fn arena_keep_mb_for(total_ram: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if total_ram >= 24 * GIB {
+        256
+    } else if total_ram >= 16 * GIB {
+        128
+    } else {
+        0
+    }
+}
+
+/// `LARP_ARENA_KEEP` in MB: the host's auto-safe default when unset or
+/// empty, an explicit `0`/`off`/`false`/`no` disables, a value clamps to
+/// [`MOST_ARENA_KEEP_MB`], and a value it cannot read keeps the default.
+fn parse_arena_keep_mb(value: Option<&str>, total_ram: u64) -> u64 {
+    let Some(value) = value else {
+        return arena_keep_mb_for(total_ram);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return arena_keep_mb_for(total_ram);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<u64>() {
+            Ok(mb) => mb.min(MOST_ARENA_KEEP_MB),
+            Err(_) => arena_keep_mb_for(total_ram),
+        },
+    }
+}
+
+/// Installed physical RAM in bytes, from `GlobalMemoryStatusEx` (0 if the
+/// call fails: no retention then).
+fn total_physical_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+}
+
+/// The arena pages kept committed between hand-outs, from
+/// `LARP_ARENA_KEEP` (auto-safe by the host's RAM when unset). Logged once.
+fn arena_keep_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb = parse_arena_keep_mb(std::env::var("LARP_ARENA_KEEP").ok().as_deref(), total_physical_ram());
+        tracing::info!(
+            "streamed memory: up to {mb} MB of returned arena pages stay committed (LARP_ARENA_KEEP, 0: disabled)"
+        );
+        ((mb << 20) / PAGE as u64) as u32
+    })
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -500,6 +631,14 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Pages kept committed between hand-outs (`LARP_ARENA_KEEP`): a bit
+    /// each, and how many are set. A block's committed prefix is kept here
+    /// when it goes back, and taken again without `VirtualAlloc` when the
+    /// same page range is handed out again.
+    kept_bits: Vec<u64>,
+    kept: u32,
+    /// The most pages kept at once ([`arena_keep_pages`]).
+    keep_pages: u32,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -521,6 +660,46 @@ fn settle_resting(
     }
 }
 
+/// Whether page `page`'s kept bit is set.
+fn kept_bit(bits: &[u64], page: u32) -> bool {
+    let (word, bit) = (page as usize / 64, 1u64 << (page % 64));
+    bits.get(word).is_some_and(|w| w & bit != 0)
+}
+
+/// Whether every page of `[page, page + pages)` is kept.
+fn all_kept_in(bits: &[u64], page: u32, pages: u32) -> bool {
+    pages != 0 && (0..pages).all(|i| kept_bit(bits, page + i))
+}
+
+/// Keeps as many of `[page, page + pages)` as `cap` leaves room for, from
+/// `page` up: returns how many were kept (the caller decommits the rest).
+fn keep_prefix_in(bits: &mut [u64], kept: &mut u32, cap: u32, page: u32, pages: u32) -> u32 {
+    let n = cap.saturating_sub(*kept).min(pages);
+    for p in page..page + n {
+        let (word, bit) = (p as usize / 64, 1u64 << (p % 64));
+        if let Some(w) = bits.get_mut(word)
+            && *w & bit == 0
+        {
+            *w |= bit;
+            *kept += 1;
+        }
+    }
+    n
+}
+
+/// Clears the kept bits of `[page, page + pages)`.
+fn unkeep_in(bits: &mut [u64], kept: &mut u32, page: u32, pages: u32) {
+    for p in page..page + pages {
+        let (word, bit) = (p as usize / 64, 1u64 << (p % 64));
+        if let Some(w) = bits.get_mut(word)
+            && *w & bit != 0
+        {
+            *w &= !bit;
+            *kept = kept.saturating_sub(1);
+        }
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -538,6 +717,9 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept_bits: vec![0; (pages as usize).div_ceil(64)],
+            kept: 0,
+            keep_pages: arena_keep_pages(),
         }
     }
 
@@ -576,29 +758,70 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            self.let_go_at(page, committed);
             self.buddy.give(page, order);
         }
+    }
+
+    /// Keeps up to [`State::keep_pages`] of a returned block's committed
+    /// pages committed, and gives the rest back to the system. Skipping the
+    /// `VirtualFree(MEM_DECOMMIT)`/`VirtualAlloc(MEM_COMMIT)` round trip for
+    /// a page the title's pager is about to recycle removes the kernel
+    /// page-fault and TLB-shootdown churn that shows as CPU frame jitter
+    /// while driving (`LARP_ARENA_KEEP`, ported from `skuza-oss/vodka`
+    /// `682324b9`, Bandaid Tier 1).
+    fn let_go_at(&mut self, page: u32, pages: u32) {
+        let kept = keep_prefix_in(&mut self.kept_bits, &mut self.kept, self.keep_pages, page, pages);
+        if kept < pages {
+            self.decommit(page + kept, pages - kept);
+        }
+    }
+
+    /// Whether any page of `[page, page + pages)` is kept.
+    fn any_kept(&self, page: u32, pages: u32) -> bool {
+        (0..pages).any(|i| kept_bit(&self.kept_bits, page + i))
+    }
+
+    /// Clears the kept bits of `[page, page + pages)` (the pages stay
+    /// committed; the caller commits them again or reuses them).
+    fn unkeep(&mut self, page: u32, pages: u32) {
+        unkeep_in(&mut self.kept_bits, &mut self.kept, page, pages);
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let keep_pages = self.keep_pages;
+        let (resting, buddy, kept_bits, kept) =
+            (&mut self.resting, &mut self.buddy, &mut self.kept_bits, &mut self.kept);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                let kept_here = keep_prefix_in(kept_bits, kept, keep_pages, page, committed);
+                if kept_here < committed {
+                    Self::decommit_at(base, page + kept_here, committed - kept_here);
+                }
                 buddy.give(page, order);
             },
         );
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// free ones; false if the host refused. Pages still committed from a
+    /// previous owner (`LARP_ARENA_KEEP`) are reused whole without
+    /// `VirtualAlloc`; a partial keep is cleared and committed cleanly so
+    /// [`State::kept_bits`] never drifts from what is actually committed.
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        if all_kept_in(&self.kept_bits, page, pages) {
+            self.unkeep(page, pages);
+            add(KEPT_REUSED, 1);
+            return true;
+        }
+        if self.any_kept(page, pages) {
+            self.unkeep(page, pages);
+        }
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
@@ -1064,7 +1287,10 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+/// Hand-outs that reused pages kept committed (`LARP_ARENA_KEEP`) instead
+/// of committing them again.
+const KEPT_REUSED: usize = 29;
+const COUNTS: usize = 30;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1237,8 +1463,9 @@ pub(crate) fn line(frames: f64) {
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
-         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits, {:.1} decommits and \
+         {:.2} reuses of a kept page a frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, \
+         {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1265,6 +1492,7 @@ pub(crate) fn line(frames: f64) {
         mb(COMMITTED.load(Relaxed)),
         c[COMMITS],
         c[DECOMMITS],
+        c[KEPT_REUSED],
         c[SYSTEM_NS] / 1e6,
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
@@ -1313,6 +1541,102 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn arena_keep_defaults_follow_the_hosts_ram_tiers() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(arena_keep_mb_for(0), 0);
+        assert_eq!(arena_keep_mb_for(8 * GIB), 0);
+        assert_eq!(arena_keep_mb_for((16 * GIB) - 1), 0, "under 16 GiB keeps none");
+        assert_eq!(arena_keep_mb_for(16 * GIB), 128);
+        assert_eq!(arena_keep_mb_for((24 * GIB) - 1), 128);
+        assert_eq!(arena_keep_mb_for(24 * GIB), 256);
+        assert_eq!(arena_keep_mb_for(32 * GIB), 256, "the benchmark PC keeps 256 MB");
+    }
+
+    #[test]
+    fn arena_keep_env_overrides_the_default_and_can_be_disabled() {
+        const GIB: u64 = 1 << 30;
+        let ram = 32 * GIB;
+        // Unset and empty: the auto-safe default.
+        assert_eq!(parse_arena_keep_mb(None, ram), 256);
+        assert_eq!(parse_arena_keep_mb(Some("  "), ram), 256);
+        // Explicit values stand, clamped to 1 GiB.
+        assert_eq!(parse_arena_keep_mb(Some("512"), ram), 512);
+        assert_eq!(parse_arena_keep_mb(Some(" 64 "), ram), 64);
+        assert_eq!(parse_arena_keep_mb(Some("999999"), ram), 1024);
+        // 0/off/false/no disables.
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert_eq!(parse_arena_keep_mb(Some(off), ram), 0, "{off:?} disables");
+        }
+        // Unreadable keeps the default.
+        assert_eq!(parse_arena_keep_mb(Some("lots"), ram), 256);
+        assert_eq!(parse_arena_keep_mb(Some("1.5"), ram), 256);
+        // A low-RAM host defaults to none.
+        assert_eq!(parse_arena_keep_mb(None, 8 * GIB), 0);
+    }
+
+    #[test]
+    fn kept_pages_are_reused_then_overflow_to_decommit() {
+        // An 8-page arena's bits, a cap of 5 pages.
+        let mut bits = vec![0u64; 1];
+        let mut kept = 0u32;
+        // A 4-page block is kept whole, then taken again without committing.
+        assert_eq!(keep_prefix_in(&mut bits, &mut kept, 5, 10, 4), 4);
+        assert!(all_kept_in(&bits, 10, 4));
+        assert_eq!(kept, 4);
+        unkeep_in(&mut bits, &mut kept, 10, 4);
+        assert!(!all_kept_in(&bits, 10, 4));
+        assert_eq!(kept, 0);
+        // 5 of 8 pages fit the cap; the rest overflow to decommit.
+        assert_eq!(keep_prefix_in(&mut bits, &mut kept, 5, 20, 8), 5);
+        assert_eq!(kept, 5);
+        assert!(all_kept_in(&bits, 20, 5));
+        assert!(!all_kept_in(&bits, 20, 8), "the 3 past the cap are not kept");
+        // At the cap nothing more is kept.
+        assert_eq!(keep_prefix_in(&mut bits, &mut kept, 5, 40, 2), 0);
+        // A partial keep is cleared so the bookkeeping never drifts.
+        unkeep_in(&mut bits, &mut kept, 20, 5);
+        assert_eq!(kept, 0);
+        assert!((0..8).all(|i| !kept_bit(&bits, 20 + i)));
+    }
+
+    #[test]
+    fn category_mode_scales_only_the_large_pools() {
+        const MB: u64 = 1 << 20;
+        let (own, asked) = (3977 * MB, 2700 * MB);
+        // The big texture/geometry pools scale by asked/own, down to 64 KiB.
+        let scaled = scaled_category_budget(1029 * MB, asked, own);
+        let expected = ((1029u128 * 2700 * MB as u128 / 3977) as u64) & !0xFFFF;
+        assert_eq!(scaled, expected);
+        assert!(scaled < 1029 * MB && scaled > 0);
+        assert_eq!(scaled & 0xFFFF, 0, "rounded down to 64 KiB");
+        for c in [96 * MB, 100 * MB, 80 * MB] {
+            assert!(scaled_category_budget(c, asked, own) < c, "{c} MB scales");
+        }
+        // The 1/8/16 MB map/UI/misc pools stay exactly the title's (never
+        // hang the map screen), capped only at `asked`.
+        for c in [MB, 8 * MB, 12 * MB, 16 * MB] {
+            assert_eq!(scaled_category_budget(c, asked, own), c, "{c} MB is preserved");
+        }
+        assert_eq!(scaled_category_budget(16 * MB, 12 * MB, 4000 * MB), 12 * MB);
+        // asked >= own is a no-op.
+        assert_eq!(scaled_category_budget(1029 * MB, own, own), 1029 * MB);
+    }
+
+    #[test]
+    fn stream_budget_mode_defaults_to_categories_and_legacy_falls_back() {
+        for default in [None, Some(""), Some("categories"), Some("CATEGORIES"), Some("junk")] {
+            assert_eq!(parse_stream_budget_mode(default), BudgetMode::Categories, "{default:?}");
+        }
+        for legacy in ["legacy", " LEGACY ", "Legacy"] {
+            assert_eq!(parse_stream_budget_mode(Some(legacy)), BudgetMode::Legacy, "{legacy:?}");
+        }
+        // The legacy mode's category rule is unchanged from 45a21d62.
+        let (own, asked) = (3977 << 20, 2700 << 20);
+        assert_eq!(category_budget(1029 << 20, asked, own, false), 1029 << 20);
+        assert_eq!(category_budget(1029 << 20, asked, own, true) & 0xFFFF, 0);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

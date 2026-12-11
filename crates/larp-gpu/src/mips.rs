@@ -653,8 +653,12 @@ pub(crate) fn budget() -> u64 {
 pub(crate) const WARMUP_PRESENTS: u64 = 120;
 
 /// Milliseconds a frame's mip changes may spend on the submitting thread
-/// unless told otherwise (`LARP_MIP_TIME_BUDGET_MS`, `0`: opt-in off by default).
-const DEFAULT_TIME_BUDGET_MS: u64 = 0;
+/// unless told otherwise (`LARP_MIP_TIME_BUDGET_MS`).
+///
+/// Cycle 21 bakes the Cycle 19.5d champion's winning value (`4` ms: the
+/// `c19-5d-quality-t4-b192-fg` run) so the smooth drain is the default;
+/// `0`/`off`/`false`/`no` still disables the bound.
+const DEFAULT_TIME_BUDGET_MS: u64 = 4;
 
 /// The largest `LARP_MIP_TIME_BUDGET_MS` honoured (a second: past it the
 /// bound is no bound worth having).
@@ -701,12 +705,16 @@ pub(crate) fn time_budget_ms() -> u64 {
 /// Default maximum pending upload-staging backlog (MiB) before
 /// `LARP_MIP_TIME_BUDGET_MS` yields and drains down to the ceiling
 /// (`LARP_MIP_MAX_BACKLOG_MB`).
-const DEFAULT_MAX_BACKLOG_MB: u64 = 128;
+///
+/// Cycle 21 bakes the Cycle 19.5d champion's winning value (`192` MiB:
+/// `c19-5d-quality-t4-b192-fg`); `0`/`off`/`false`/`no` still disables the
+/// safety valve.
+const DEFAULT_MAX_BACKLOG_MB: u64 = 192;
 
 /// Largest `LARP_MIP_MAX_BACKLOG_MB` honoured (4 GiB).
 const MOST_MAX_BACKLOG_MB: u64 = 4096;
 
-/// Pending staging bytes (`LARP_MIP_MAX_BACKLOG_MB`, default `128` MiB) past
+/// Pending staging bytes (`LARP_MIP_MAX_BACKLOG_MB`, default `192` MiB) past
 /// which `Host::mips_send` temporarily bypasses `LARP_MIP_TIME_BUDGET_MS` until
 /// the backlog drops back below the ceiling. `0` / `off` / `false` / `no`
 /// disables the safety valve; empty or unreadable input keeps the default.
@@ -728,7 +736,7 @@ fn parse_max_backlog_bytes(value: Option<&str>) -> u64 {
 }
 
 /// Configured pending mip-upload staging ceiling in bytes
-/// (`LARP_MIP_MAX_BACKLOG_MB`, default `128` MiB; `0`: disabled).
+/// (`LARP_MIP_MAX_BACKLOG_MB`, default `192` MiB; `0`: disabled).
 pub(crate) fn max_backlog_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -3720,8 +3728,9 @@ pub(crate) fn line(frames: f64) {
 mod budget_tests {
     use super::{
         DEFAULT_EMERGENCY_BUDGET_MS, DEFAULT_MAX_BACKLOG_MB, DEFAULT_TIER0_BUDGET_US, DEFAULT_TIER0_MAX_SLOTS,
-        DEFAULT_TIER1_MAX_SLOTS, DEFAULT_VALVE_BUDGET_MS, POST_DEADLINE_SHOWS, TIER3_BURST_CHANGES, TIER3_BURST_MS,
-        WARMUP_PRESENTS, add_frame_tier0_slots, add_frame_tier1_slots, add_frame_us, backlog_exceeded, drain_tier,
+        DEFAULT_TIER1_MAX_SLOTS, DEFAULT_TIME_BUDGET_MS, DEFAULT_VALVE_BUDGET_MS, POST_DEADLINE_SHOWS,
+        TIER3_BURST_CHANGES, TIER3_BURST_MS, WARMUP_PRESENTS, add_frame_tier0_slots, add_frame_tier1_slots, add_frame_us,
+        backlog_exceeded, drain_tier,
         drains_everything, emergency_backlog_bytes, frame_tier0_slots, frame_tier1_slots, hard_oom_backlog_bytes,
         mip_barrier_runs, parse_batch_mip_barriers, parse_budget, parse_emergency_budget_ms, parse_max_backlog_bytes,
         parse_mips_precreate, parse_tier0_budget_us, parse_tier0_max_slots, parse_tier1_max_slots,
@@ -3845,30 +3854,34 @@ mod budget_tests {
         }
     }
 
-    /// `LARP_MIP_TIME_BUDGET_MS`: opt-in (`0` unless set to a positive ms),
-    /// zero for no bound, the default for a value it cannot read.
+    /// `LARP_MIP_TIME_BUDGET_MS`: Cycle 21 bakes the Cycle 19.5d champion's
+    /// `4` ms default, zero for no bound, the default for a value it cannot
+    /// read.
     #[test]
-    fn the_wall_clock_budget_is_eight_milliseconds_unless_told_otherwise() {
-        assert_eq!(parse_time_budget_ms(None), 0);
-        assert_eq!(parse_time_budget_ms(Some("")), 0);
-        assert_eq!(parse_time_budget_ms(Some("   ")), 0);
+    fn the_wall_clock_budget_is_four_milliseconds_unless_told_otherwise() {
+        assert_eq!(parse_time_budget_ms(None), 4);
+        assert_eq!(parse_time_budget_ms(Some("")), 4);
+        assert_eq!(parse_time_budget_ms(Some("   ")), 4);
         for off in ["0", "off", "OFF", "false", "no", " Off "] {
             assert_eq!(parse_time_budget_ms(Some(off)), 0, "{off:?} is no bound");
         }
         assert_eq!(parse_time_budget_ms(Some("12")), 12);
         assert_eq!(parse_time_budget_ms(Some(" 4 ")), 4);
         for bad in ["lots", "-4", "8.5", "0x10"] {
-            assert_eq!(parse_time_budget_ms(Some(bad)), 0, "{bad:?} is the default");
+            assert_eq!(parse_time_budget_ms(Some(bad)), 4, "{bad:?} is the default");
         }
         // (past a second the bound is no bound worth having)
         assert_eq!(parse_time_budget_ms(Some("99999")), 1000);
+        assert_eq!(DEFAULT_TIME_BUDGET_MS, 4, "the documented default");
     }
 
-    /// `LARP_MIP_MAX_BACKLOG_MB`: defaults to 128 MiB so `LARP_MIP_TIME_BUDGET_MS`
-    /// never lets pending staging buffers balloon to OOM; `0`/`off` disables it.
+    /// `LARP_MIP_MAX_BACKLOG_MB`: defaults to the Cycle 19.5d champion's
+    /// 192 MiB so `LARP_MIP_TIME_BUDGET_MS` never lets pending staging
+    /// buffers balloon to OOM; `0`/`off` disables it.
     #[test]
     fn max_backlog_mb_parses_defaults_and_bounds() {
         let def = DEFAULT_MAX_BACKLOG_MB << 20;
+        assert_eq!(DEFAULT_MAX_BACKLOG_MB, 192, "the documented default");
         assert_eq!(parse_max_backlog_bytes(None), def);
         assert_eq!(parse_max_backlog_bytes(Some("")), def);
         assert_eq!(parse_max_backlog_bytes(Some("   ")), def);
@@ -3911,7 +3924,7 @@ mod budget_tests {
     fn the_emergency_backlog_is_twice_the_ceiling() {
         let def = DEFAULT_MAX_BACKLOG_MB << 20;
         assert_eq!(emergency_backlog_bytes(def), def * 2);
-        assert_eq!(emergency_backlog_bytes(def), 256 << 20);
+        assert_eq!(emergency_backlog_bytes(def), 384 << 20);
         assert_eq!(emergency_backlog_bytes(0), 0, "no cap: no emergency tier");
         assert_eq!(emergency_backlog_bytes(u64::MAX), u64::MAX, "saturating");
     }
@@ -3922,7 +3935,7 @@ mod budget_tests {
     fn the_hard_oom_backlog_is_four_times_the_ceiling() {
         let def = DEFAULT_MAX_BACKLOG_MB << 20;
         assert_eq!(hard_oom_backlog_bytes(def), def * 4);
-        assert_eq!(hard_oom_backlog_bytes(def), 512 << 20);
+        assert_eq!(hard_oom_backlog_bytes(def), 768 << 20);
         assert_eq!(hard_oom_backlog_bytes(0), 0, "no cap: no hard tier");
         assert_eq!(hard_oom_backlog_bytes(u64::MAX), u64::MAX, "saturating");
     }

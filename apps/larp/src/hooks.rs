@@ -2419,6 +2419,37 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Applies `#3362` in the image at `base`, if it is the build we have it
+/// for: the title's own camera motion-vector turn-rate clamp (a `ja` at
+/// `title+0x87_52D4`) becomes six NOPs, so fast camera turns -- controller
+/// or mouse -- keep full motion vectors for DLSS and frame generation (less
+/// ghosting and breakup on turns). `LARP_TURN_LIMIT=1` opts out. Call before
+/// the title runs.
+///
+/// GPL-3.0: `#3362` from SAS CNF LARP LAUNCHER 1.4.2 by SASKOMANDO
+/// (`3c3ed03`) via `larpcity/larp` #3362 and `skuza-oss/vodka` `79a6612b`.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    if larp_core::switch::on("LARP_TURN_LIMIT") {
+        tracing::info!("hook: the camera turn-rate clamp stays (LARP_TURN_LIMIT=1)");
+        return;
+    }
+    let Some(load) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit.as_ref()) else {
+        tracing::warn!("hook: none for this build (camera turn-rate clamp): fast turns keep the title's clamp");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `patch` compares the old bytes
+    // before writing the same-length NOPs.
+    match unsafe { larp_loader::patch(base + load.rva, load.old, load.new) } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{:#x}", base + load.rva),
+            "hook: the camera motion-vector turn-rate clamp is gone (fast turns keep full motion vectors for \
+             DLSS/FG)"
+        ),
+        Err(e) => tracing::warn!("hook: camera turn-rate clamp at title+{:#x} not patched: {e}", load.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

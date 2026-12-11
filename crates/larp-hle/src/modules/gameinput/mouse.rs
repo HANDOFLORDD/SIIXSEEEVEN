@@ -2006,6 +2006,13 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
+    if crate::mousehook::raw_thread_owns_input() {
+        // The dedicated raw-input thread (`LARP_MOUSE_RAW_THREAD`) already
+        // registered a message-only window with `RIDEV_INPUTSINK`; a second
+        // registration here would replace it.
+        tracing::info!("mouse: Raw Input owned by the dedicated raw-input thread");
+        return;
+    }
     let _ = load_config();
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
@@ -2362,21 +2369,33 @@ pub fn handle_window_message(
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
                         // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
+                        add_raw_motion(m.lLastX, m.lLastY);
                     }
                 }
             }
             false
         }
         _ => false,
+    }
+}
+
+/// Relative mouse counts from a `WM_INPUT`, on the title's window or on the
+/// dedicated raw-input thread (`crate::mousehook`, `LARP_MOUSE_RAW_THREAD`):
+/// the right-stick hold's counts, the vehicle's motion note, and the direct
+/// camera's share (`LARP_MOUSE_CAMERA=direct`; nothing otherwise). Dormant
+/// while the mouse is not captured, so the thread is zero-cost with a pad.
+pub(crate) fn add_raw_motion(dx: i32, dy: i32) {
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
     }
 }
 

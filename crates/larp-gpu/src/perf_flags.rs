@@ -10,6 +10,9 @@ pub(crate) const RUNTIME_ONLY: &[&str] = &[
     "LARP_MIP_TIER0_MAX_SLOTS",
     "LARP_MIP_TIER0_BUDGET_MS",
     "LARP_MIP_TIER1_MAX_SLOTS",
+    "LARP_ARENA_KEEP",
+    "LARP_STREAM_BUDGET_MODE",
+    "LARP_OPT_ASYNC_FG_PACER",
 ];
 
 #[inline]
@@ -129,11 +132,19 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER0_MAX_SLOTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER0_BUDGET_MS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER1_MAX_SLOTS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_ARENA_KEEP"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_STREAM_BUDGET_MODE"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_OPT_ASYNC_FG_PACER"));
         for var in RUNTIME_ONLY {
             assert!(
                 !larp_shader::SWITCHES.contains(var),
                 "{var} must remain runtime-only and never appear in larp_shader::SWITCHES"
             );
+        }
+        // The two switches that live in `apps/larp` / `larp-hle` must stay
+        // runtime-only too (no shader-cache-key contamination).
+        for var in ["LARP_TURN_LIMIT", "LARP_MOUSE_RAW_THREAD"] {
+            assert!(!larp_shader::SWITCHES.contains(&var), "{var} must remain a runtime switch");
         }
     }
 }

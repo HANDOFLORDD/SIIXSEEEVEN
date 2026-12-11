@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -61,8 +61,12 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+///
+/// One packed `(dx, dy)` in one `AtomicU64` (the [`AtomicPair`] ported from
+/// `skuza-oss/vodka` `79a6612b`, `crates/larp-hle/src/mouselook.rs`): a
+/// reader takes both from one swap, so a diagonal never tears between the x
+/// of one packet and the y of the next (MnK camera stepping).
+static CAM_MOTION: AtomicPair = AtomicPair::new();
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -76,6 +80,78 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
         Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
     }
 }
+
+/// `LARP_MOUSE_RAW_THREAD`: the dedicated raw-input thread is on unless the
+/// value is `0`/`off`/`false`/`no` (then the title window's own
+/// `PeekMessageA` pump reads `WM_INPUT`, as before).
+fn parse_raw_thread(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+/// A packed `(dx, dy)` of 32-bit mouse counts in one `AtomicU64`.
+///
+/// GPL-3.0: ported from `skuza-oss/vodka` `79a6612b`
+/// (`crates/larp-hle/src/mouselook.rs`), which packs the two relative
+/// counts in one atomic so a diagonal never tears; the direct camera here
+/// takes them with one swap.
+#[derive(Debug, Default)]
+struct AtomicPair(AtomicU64);
+
+impl AtomicPair {
+    const fn new() -> AtomicPair {
+        AtomicPair(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn pack(dx: i32, dy: i32) -> u64 {
+        ((dx as u32 as u64) << 32) | (dy as u32 as u64)
+    }
+
+    #[inline]
+    fn unpack(value: u64) -> (i32, i32) {
+        ((value >> 32) as u32 as i32, (value & 0xFFFF_FFFF) as u32 as i32)
+    }
+
+    /// Adds `(dx, dy)`, each wrapping as the counts do on a fast flick.
+    fn add(&self, dx: i32, dy: i32) {
+        let mut current = self.0.load(Ordering::Relaxed);
+        loop {
+            let (cx, cy) = Self::unpack(current);
+            let next = Self::pack(cx.wrapping_add(dx), cy.wrapping_add(dy));
+            match self.0.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Takes both counts, leaving none.
+    fn take(&self) -> (i32, i32) {
+        Self::unpack(self.0.swap(0, Ordering::AcqRel))
+    }
+
+    /// Drops the pending motion.
+    fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    /// The pending motion, not taken.
+    #[cfg(test)]
+    fn peek(&self) -> (i32, i32) {
+        Self::unpack(self.0.load(Ordering::Acquire))
+    }
+}
+
+/// Dedicated raw-input thread (`LARP_MOUSE_RAW_THREAD`, default on), started
+/// with the direct camera: zero cost with a controller (the thread sleeps in
+/// `GetMessageW`, and `mouse::add_raw_motion` drops anything while the mouse
+/// is not captured).
+static RAW_THREAD_WANTED: LazyLock<bool> =
+    LazyLock::new(|| parse_raw_thread(std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref()));
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
 /// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
@@ -147,15 +223,13 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        CAM_MOTION.add(dx, dy);
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    CAM_MOTION.clear();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -180,8 +254,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = CAM_MOTION.take();
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
     (dx, dy)
@@ -360,11 +433,15 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
-        ),
+        Ok(()) => {
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                radians_per_count = *CAMERA_SENS,
+                "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            );
+            // The dedicated raw-input thread, once the camera's hook is in.
+            start_raw_thread();
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
@@ -372,9 +449,168 @@ pub unsafe fn install(base: usize) {
     }
 }
 
+/// Whether the dedicated raw-input thread owns `WM_INPUT`
+/// (`LARP_MOUSE_RAW_THREAD`): the title window then leaves Raw Input's
+/// registration to it (`mouse::register_raw_mouse`).
+pub fn raw_thread_owns_input() -> bool {
+    RAW_INPUT_OWNED.load(Ordering::Acquire)
+}
+
+/// Set once the raw-input thread's `RIDEV_INPUTSINK` registration has
+/// succeeded.
+static RAW_INPUT_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Starts the dedicated raw-input thread when the direct camera is in and
+/// `LARP_MOUSE_RAW_THREAD` leaves it on.
+///
+/// GPL-3.0: the dedicated raw-input thread and its `RIDEV_INPUTSINK`
+/// message-only window are adapted from `skuza-oss/vodka` `79a6612b`
+/// (`crates/larp-hle/src/mouselook.rs`, `vodka-raw-mouse`), via
+/// `larpcity/larp` `mousehook`.
+fn start_raw_thread() {
+    if !*RAW_THREAD_WANTED {
+        tracing::info!("mouse camera: LARP_MOUSE_RAW_THREAD off; WM_INPUT stays on the title window");
+        return;
+    }
+    match std::thread::Builder::new().name("larp-raw-mouse".into()).spawn(raw_mouse_thread) {
+        Ok(_) => tracing::info!("mouse camera: dedicated raw-input thread (larp-raw-mouse, RIDEV_INPUTSINK)"),
+        Err(e) => tracing::warn!(error = %e, "mouse camera: no raw-input thread; WM_INPUT stays on the title window"),
+    }
+}
+
+#[cfg(windows)]
+fn raw_mouse_thread() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, RegisterClassW, TranslateMessage, WNDCLASSW,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let class = wide("larp-raw-mouse");
+    // SAFETY: the process's own module handle; a static window callback; the
+    // message-only window and its events are ours for the process's life.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(raw_mouse_window),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        // (A class left registered by an earlier run is harmless.)
+        RegisterClassW(&wc);
+        let hwnd: HWND = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            tracing::warn!("mouse camera: no message-only raw-input window; WM_INPUT stays on the title window");
+            return;
+        }
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            // The sink keeps WM_INPUT coming while the title is not
+            // foreground; the title window's registration is replaced.
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        if RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+            tracing::warn!(
+                "mouse camera: RegisterRawInputDevices failed on the raw-input thread; WM_INPUT stays on the title \
+                 window"
+            );
+            return;
+        }
+        RAW_INPUT_OWNED.store(true, Ordering::Release);
+        let mut msg: MSG = std::mem::zeroed();
+        // Event-driven (`GetMessageW` blocks): no polling spin when the
+        // mouse is still, so this thread is free with a controller.
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn raw_mouse_window(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT {
+        read_raw_motion(lparam);
+        return 0;
+    }
+    // SAFETY: the default handler for everything else.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Reads one `WM_INPUT` mouse packet from the raw-input thread's window and
+/// gives its relative counts to the mouse controls (the right-stick hold,
+/// the vehicle's motion, and the direct camera, via
+/// `mouse::add_raw_motion`).
+#[cfg(windows)]
+fn read_raw_motion(lparam: windows_sys::Win32::Foundation::LPARAM) {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+    };
+    let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: `raw` is sized for the largest raw packet; `lparam` is the
+    // packet handle from a WM_INPUT of our own window.
+    let got = unsafe {
+        GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            raw.as_mut_ptr().cast(),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if got == u32::MAX {
+        return;
+    }
+    // SAFETY: the call filled `raw` for the packet the header names.
+    let raw = unsafe { raw.assume_init() };
+    if raw.header.dwType != RIM_TYPEMOUSE as u32 {
+        return;
+    }
+    // SAFETY: a mouse packet (the header says so).
+    let m = unsafe { raw.data.mouse };
+    if m.usFlags & 1 != 0 || (m.lLastX == 0 && m.lLastY == 0) {
+        return;
+    }
+    mouse::add_raw_motion(m.lLastX, m.lLastY);
+}
+
+#[cfg(not(windows))]
+fn start_raw_thread() {
+    // (No raw-input thread off Windows; the flag stays unread.)
+    let _ = *RAW_THREAD_WANTED;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{AtomicPair, parse_direct_camera, parse_raw_thread};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -389,5 +625,45 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn the_raw_input_thread_is_on_unless_told_otherwise() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some(" ON "), Some("yes")] {
+            assert!(parse_raw_thread(on), "{on:?} leaves it on");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!parse_raw_thread(Some(off)), "{off:?} disables the thread");
+        }
+    }
+
+    #[test]
+    fn an_atomic_pair_packs_unpacks_and_wraps_each_axis() {
+        let pair = AtomicPair::new();
+        assert_eq!(pair.peek(), (0, 0));
+        pair.add(3, 4);
+        assert_eq!(pair.peek(), (3, 4));
+        pair.add(-1, 2);
+        assert_eq!(pair.peek(), (2, 6));
+        // Negative deltas round-trip (the sign bit of each 32-bit half).
+        let pair = AtomicPair::new();
+        pair.add(-7, -9);
+        assert_eq!(pair.peek(), (-7, -9));
+        // One axis wrapping does not touch the other.
+        let pair = AtomicPair::new();
+        pair.add(i32::MAX, 1);
+        pair.add(1, 1);
+        assert_eq!(pair.peek(), (i32::MIN, 2));
+    }
+
+    #[test]
+    fn an_atomic_pair_takes_and_clears() {
+        let pair = AtomicPair::new();
+        pair.add(11, -13);
+        assert_eq!(pair.take(), (11, -13));
+        assert_eq!(pair.peek(), (0, 0), "take leaves none");
+        pair.add(5, 6);
+        pair.clear();
+        assert_eq!(pair.take(), (0, 0));
     }
 }
