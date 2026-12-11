@@ -5,8 +5,11 @@ crates/larp-gpu/src/shader_cache.rs text eol=lf
 
 # Exclude upstream replacement shader dumps from GitHub Linguist language stats
 # so the repository accurately reflects its Rust + TypeScript codebase.
-shaders/replace/** linguist-vendored
-*.views linguist-vendored
-*.interface linguist-vendored
+shaders/replace/* linguist-vendored=true
+shaders/replace/** linguist-vendored=true
+shaders/replace/*.hlsl linguist-vendored=true
+shaders/replace/*.hlsli linguist-vendored=true
+*.views linguist-vendored=true
+*.interface linguist-vendored=true
 launcher/src-tauri/Cargo.lock linguist-generated
 Cargo.lock linguist-generated
