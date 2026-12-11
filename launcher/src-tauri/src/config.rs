@@ -8,6 +8,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProfileMode {
@@ -139,6 +143,9 @@ pub struct UserConfig {
     pub console_profile: Option<ConsoleProfile>,
     pub borderless: Option<bool>,
     pub no_tearing: Option<bool>,
+    /// Minimize the launcher while the game runs and bring it back on exit.
+    #[serde(default = "default_true")]
+    pub minimize_on_launch: bool,
     pub prompts: Option<Prompts>,
     pub frame_rate: Option<u32>,
     pub extra_env: BTreeMap<String, String>,
@@ -157,6 +164,7 @@ impl Default for UserConfig {
             console_profile: None,
             borderless: None,
             no_tearing: None,
+            minimize_on_launch: true,
             prompts: None,
             frame_rate: None,
             extra_env: BTreeMap::new(),
@@ -227,7 +235,20 @@ mod tests {
         let config = UserConfig::default();
         assert_eq!(config.profile_mode, ProfileMode::Auto);
         assert_eq!(config.game_exe, None);
+        assert!(config.minimize_on_launch);
         assert!(config.extra_env.is_empty());
+    }
+
+    #[test]
+    fn minimize_on_launch_defaults_to_true_and_keeps_explicit_false() {
+        let defaulted: UserConfig = serde_json::from_str(r#"{"game_exe":null}"#).unwrap();
+        assert!(defaulted.minimize_on_launch);
+
+        let off: UserConfig = serde_json::from_str(r#"{"minimize_on_launch":false}"#).unwrap();
+        assert!(!off.minimize_on_launch);
+
+        let text = serde_json::to_string(&off).unwrap();
+        assert!(text.contains("\"minimize_on_launch\":false"));
     }
 
     #[test]
@@ -242,6 +263,7 @@ mod tests {
         config.console_profile = Some(ConsoleProfile::SeriesX);
         config.borderless = Some(true);
         config.no_tearing = Some(false);
+        config.minimize_on_launch = false;
         config.prompts = Some(Prompts::PlayStation);
         config.frame_rate = Some(60);
         config.extra_env.insert("LARP_LOG".into(), "info".into());

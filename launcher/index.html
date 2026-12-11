@@ -8,145 +8,191 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <div class="app">
-      <header class="top">
-        <div class="wordmark">
-          <span class="mark">SIIXSEEEVEN</span><span class="ver">v1.0</span>
-        </div>
-        <div class="hw-pill" id="hw-pill" title="Detected hardware">Detecting hardware…</div>
-      </header>
-
-      <div class="notice hidden" id="notice" role="status"></div>
-
-      <main class="stack">
-        <section class="card step" id="game-card">
-          <div class="step-no">1</div>
-          <div class="step-body">
-            <h2>Game file</h2>
-            <p class="hint">
-              Attach <code>game_scarlett_master.exe</code>, or the folder that holds it.
-            </p>
-
-            <div id="game-empty">
-              <div class="row wrap">
-                <button class="btn" id="attach-exe">Attach game .exe</button>
-                <button class="btn ghost" id="attach-folder">Choose folder</button>
-              </div>
-              <div class="dropzone" id="dropzone">
-                <span>Drop the game .exe or its folder here</span>
-              </div>
-              <div class="detected hidden" id="detected-row">
-                <span class="hint" id="detected-text"></span>
-                <button class="link" id="use-detected">Use detected game</button>
-              </div>
-            </div>
-
-            <div class="found hidden" id="game-found">
-              <span class="dot" aria-hidden="true"></span>
-              <span class="filename" id="game-name"></span>
-              <button class="link" id="change-game">Change</button>
-            </div>
-            <div class="warn hidden" id="game-warning"></div>
+    <div class="shell">
+      <aside class="rail">
+        <div class="brand">
+          <div class="brand-row">
+            <span class="brand-name">SIIXSEEEVEN</span>
+            <span class="brand-ver">v1.0</span>
           </div>
+          <span class="brand-line" aria-hidden="true"></span>
+        </div>
+
+        <nav class="nav" aria-label="Launcher sections">
+          <button class="nav-item active" type="button" data-tab="play" aria-current="page">
+            <span class="nav-bar" aria-hidden="true"></span>Play
+          </button>
+          <button class="nav-item" type="button" data-tab="tuning">
+            <span class="nav-bar" aria-hidden="true"></span>Tuning
+          </button>
+          <button class="nav-item" type="button" data-tab="system">
+            <span class="nav-bar" aria-hidden="true"></span>System
+          </button>
+        </nav>
+
+        <div class="rail-spacer"></div>
+
+        <section class="hw-card" aria-label="Detected hardware">
+          <div class="hw-gpu" id="hw-gpu">Detecting hardware…</div>
+          <dl class="hw-rows">
+            <div><dt>VRAM</dt><dd id="hw-vram">—</dd></div>
+            <div><dt>CPU</dt><dd id="hw-cpu">—</dd></div>
+            <div><dt>RAM</dt><dd id="hw-ram">—</dd></div>
+          </dl>
+          <div class="tier-chip" id="tier-chip">AUTO PROFILE</div>
         </section>
 
-        <section class="card step play-card">
-          <div class="step-no">2</div>
-          <div class="step-body">
-            <div class="row between">
-              <h2>Play</h2>
-              <div class="tier" id="tier-badge"></div>
-            </div>
-            <p class="hint" id="plan-hint"></p>
+        <p class="rail-foot">GPL-3.0 · offline · privacy-scrubbed</p>
+      </aside>
 
-            <div class="play-row">
-              <button class="btn play" id="play" disabled>PLAY</button>
-              <button class="btn danger hidden" id="stop">Stop</button>
+      <main class="stage">
+        <section class="tab-panel" id="tab-play" aria-label="Play">
+          <div class="game-bar">
+            <div class="game-attached hidden" id="game-attached">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span class="game-name" id="game-name">game_scarlett_master.exe</span>
+              <button class="ghost-btn" type="button" id="change-game">Change</button>
             </div>
+            <div class="game-empty" id="game-empty">
+              <span class="game-empty-label">No game attached</span>
+              <div class="game-actions">
+                <button class="ghost-btn" type="button" id="attach-exe">Attach Game .exe</button>
+                <button class="ghost-btn" type="button" id="attach-folder">Folder</button>
+              </div>
+            </div>
+            <button class="quick-attach hidden" type="button" id="detected-btn">
+              Use detected <b id="detected-name"></b>
+            </button>
+          </div>
 
-            <div class="progress hidden" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+          <div class="banners" id="banners"></div>
+
+          <div class="tiles">
+            <button class="tile" type="button" data-goto="tuning">
+              <span class="tile-label">Display &amp; Upscaler</span>
+              <span class="tile-value" id="tile-display">—</span>
+              <span class="tile-note" id="tile-display-note">Reading profile…</span>
+            </button>
+            <button class="tile" type="button" data-goto="tuning">
+              <span class="tile-label">Frame Gen</span>
+              <span class="tile-value" id="tile-framegen">—</span>
+              <span class="tile-note" id="tile-framegen-note">Reading profile…</span>
+            </button>
+            <button class="tile" type="button" data-goto="tuning">
+              <span class="tile-label">VRAM Profile</span>
+              <span class="tile-value" id="tile-vram">—</span>
+              <span class="tile-note" id="tile-vram-note">Reading profile…</span>
+            </button>
+            <button class="tile" type="button" data-goto="system">
+              <span class="tile-label">Runtimes</span>
+              <span class="tile-value" id="tile-runtimes">—</span>
+              <span class="tile-note" id="tile-runtimes-note">Checking packages…</span>
+            </button>
+          </div>
+
+          <div class="hero">
+            <div class="hero-status" id="status">Attach the game to begin.</div>
+            <button class="play-btn" type="button" id="play" disabled>PLAY</button>
+            <button class="stop-btn hidden" type="button" id="stop">
+              <span>Stop</span>
+              <span class="elapsed" id="elapsed">0:00</span>
+            </button>
+            <div
+              class="progress hidden"
+              id="progress"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
               <div class="bar" id="bar"></div>
             </div>
-            <div class="status" id="status">Attach the game to begin.</div>
-            <div class="warn hidden" id="tips"></div>
+            <div class="hotkeys">
+              <span class="hotkey"><kbd>F9</kbd> In-Game HUD</span>
+              <span class="hotkey"><kbd>F8</kbd> Camera Center</span>
+            </div>
           </div>
         </section>
 
-        <section class="card quick">
-          <div class="row between">
-            <h2>Quick settings</h2>
-            <button class="link" id="reset">Reset Auto</button>
+        <section class="tab-panel hidden" id="tab-tuning" aria-label="Tuning">
+          <div class="panel-head">
+            <div>
+              <h1>Tuning</h1>
+              <p>The auto-tuner's switches, editable. Reset returns to the measured profile.</p>
+            </div>
+            <button class="ghost-btn" type="button" id="reset">Reset to Auto</button>
           </div>
-          <div class="grid" id="quick"></div>
+
+          <div class="seg-list" id="seg-list"></div>
+
+          <div class="sharpen">
+            <label class="seg-label" for="sharpen">Sharpening</label>
+            <input id="sharpen" type="range" min="0" max="1" step="0.01" value="0.40" />
+            <output class="sharpen-value" id="sharpen-value">0.40</output>
+          </div>
+
+          <p class="profile-note" id="profile-note">Reading the launch profile…</p>
         </section>
 
-        <section class="card drawer">
-          <button class="drawer-head" id="drawer-toggle" aria-expanded="false" aria-controls="drawer-body">
-            <span>Advanced &amp; Support</span><span class="chev" aria-hidden="true">›</span>
-          </button>
-          <div class="drawer-body hidden" id="drawer-body">
-            <div class="adv-block">
-              <h3>Launch preview</h3>
-              <p class="hint">Read-only: exactly what the PLAY button will start.</p>
-              <pre class="command" id="preview-command">…</pre>
-              <details class="env">
-                <summary>Environment (<span id="env-count">0</span>)</summary>
-                <pre class="env-list" id="preview-env"></pre>
-              </details>
+        <section class="tab-panel hidden" id="tab-system" aria-label="System">
+          <div class="panel-head">
+            <div>
+              <h1>System</h1>
+              <p>Runtime readiness, maintenance and the exact launch line.</p>
             </div>
+            <button class="ghost-btn" type="button" id="verify-runtimes">Re-verify / Repair</button>
+          </div>
 
-            <div class="adv-block">
-              <h3>Maintenance</h3>
-              <div class="row wrap">
-                <button class="btn ghost" id="open-saves">Open Saves</button>
-                <button class="btn ghost" id="open-logs">Open Logs</button>
-                <button class="btn ghost" id="export-log">Export Anonymized Log</button>
-                <button class="btn ghost" id="verify-runtimes">Re-verify Runtimes</button>
-                <button class="btn ghost danger-text" id="clear-cache">Clear Shader Cache</button>
-              </div>
-            </div>
+          <div class="runtime-list" id="runtime-list" aria-live="polite"></div>
 
-            <div class="adv-block" id="credits">
-              <h3>About &amp; Credits</h3>
-              <p class="hint">
-                SIIXSEEEVEN v1.0 is an independent, minimal front-end for the
-                <strong>larp</strong> runtime. No game files are included.
-              </p>
-              <ul class="credits-list">
-                <li><strong>larpcity/larp</strong> — the runtime, GPL-3.0-or-later.</li>
-                <li><strong>skuza-oss/vodka</strong> — launcher research and runtime mirrors, GPL-3.0-or-later.</li>
-                <li><strong>Microsoft</strong> — Direct3D 12 Agility SDK (auto-downloaded).</li>
-                <li><strong>AMD</strong> — FidelityFX SDK / FSR 3.1 (auto-downloaded).</li>
-                <li><strong>NVIDIA</strong> — DLSS (auto-downloaded, not redistributed).</li>
-                <li><strong>SDL3</strong> — controller support for the runtime.</li>
-              </ul>
-              <p class="hint small">
-                Proprietary DLLs are downloaded from their vendors' official releases on first
-                use, checked against pinned SHA-256 values, and never shipped in this archive.
-              </p>
+          <div class="section-title">Maintenance</div>
+          <div class="action-grid">
+            <button class="ghost-btn" type="button" id="open-saves">Open Saves</button>
+            <button class="ghost-btn" type="button" id="backup-saves">Backup Saves</button>
+            <button class="ghost-btn" type="button" id="open-logs">Open Logs</button>
+            <button class="ghost-btn" type="button" id="export-log">Export Anonymized Log</button>
+            <button class="ghost-btn danger-text" type="button" id="clear-cache">
+              Clear Shader Cache
+            </button>
+          </div>
+          <div class="inline-confirm hidden" id="clear-confirm">
+            <span>Clear the shader cache? The next launch rebuilds it, which can take a while.</span>
+            <div class="inline-confirm-actions">
+              <button class="ghost-btn danger-text" type="button" id="clear-yes">Clear</button>
+              <button class="ghost-btn" type="button" id="clear-no">Cancel</button>
             </div>
+          </div>
+
+          <details class="preview" id="preview">
+            <summary>Launch Preview <span class="mono" id="preview-count">0 env</span></summary>
+            <pre class="command" id="preview-command">…</pre>
+            <pre class="env-list" id="preview-env"></pre>
+          </details>
+
+          <div class="credits">
+            <div class="section-title">About &amp; Credits</div>
+            <p>
+              SIIXSEEEVEN v1.0 is an independent, minimal front-end for the
+              <strong>larp</strong> runtime. No game files are included.
+            </p>
+            <ul>
+              <li><strong>larpcity/larp</strong> — the runtime, GPL-3.0-or-later.</li>
+              <li><strong>skuza-oss/vodka</strong> — launcher research and runtime mirrors, GPL-3.0-or-later.</li>
+              <li><strong>Microsoft</strong> — Direct3D 12 Agility SDK (auto-downloaded).</li>
+              <li><strong>AMD</strong> — FidelityFX SDK / FSR 3.1 (auto-downloaded).</li>
+              <li><strong>NVIDIA</strong> — DLSS (auto-downloaded, not redistributed).</li>
+              <li><strong>SDL3</strong> — controller support for the runtime.</li>
+            </ul>
+            <p class="small">
+              Proprietary DLLs are downloaded from their vendors' official releases on first use,
+              checked against pinned SHA-256 values, and never shipped in this archive.
+            </p>
           </div>
         </section>
       </main>
-
-      <footer class="foot">
-        <span>SIIXSEEEVEN v1.0</span>
-        <span>Press <kbd>F9</kbd> in-game for the HUD</span>
-      </footer>
     </div>
 
-    <div class="crash hidden" id="crash" role="alert">
-      <div class="crash-head">
-        <span class="crash-mark">!</span>
-        <strong id="crash-title">The game stopped early</strong>
-        <button class="link" id="crash-dismiss">Dismiss</button>
-      </div>
-      <p id="crash-cause"></p>
-      <p class="crash-fix" id="crash-fix"></p>
-      <div class="row wrap">
-        <button class="btn ghost" id="crash-action">Re-verify Runtimes</button>
-        <button class="btn ghost" id="crash-export">Export Anonymized Log</button>
-      </div>
+    <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+      <span>Drop the game .exe or its folder</span>
     </div>
 
     <div class="toast hidden" id="toast" role="status"></div>

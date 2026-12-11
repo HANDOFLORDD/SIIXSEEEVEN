@@ -1,12 +1,12 @@
-// SIIXSEEEVEN v1.0 — the two-click shell around the Rust backend.
+// SIIXSEEEVEN v1.0 — the cockpit around the Rust backend.
 //
-// Everything the window shows comes from a Tauri command; the launcher's own
-// logic (tiers, downloads, settings, redaction) stays in Rust. This file only
-// renders state, forwards the few user choices, and shows the Crash Doctor.
+// Every value the window shows comes from a Tauri command; tiers, downloads,
+// settings and redaction stay in Rust. This file renders state, forwards the
+// user's choices, and keeps the shell feeling like one instrument.
 
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { confirm, open } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 
 import {
   api,
@@ -22,10 +22,14 @@ import {
   type Prompts,
   type Resolution,
   type RuntimeStatus,
+  type Tier,
   type Upscaler,
   type UpscalerMode,
   type UserConfig,
 } from "./api";
+
+// ---------------------------------------------------------------------------
+// Small helpers
 
 function el<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -45,6 +49,48 @@ function text(node: HTMLElement, value: string): void {
   node.textContent = value;
 }
 
+type Tab = "play" | "tuning" | "system";
+
+const TAB_PANELS: Record<Tab, string> = {
+  play: "tab-play",
+  tuning: "tab-tuning",
+  system: "tab-system",
+};
+
+const TIER_LABELS: Record<Tier, string> = {
+  "compact-6gb": "6 GB SHIELD",
+  "champion-8gb": "8 GB CHAMPION",
+  "ultra-12gb-plus": "12 GB+ ULTRA",
+};
+
+function resolutionLabel(value: Resolution): string {
+  return value === "native" ? "Native" : value;
+}
+
+function upscalerLabel(value: Upscaler): string {
+  if (value === "dlss") return "DLSS";
+  if (value === "fsr") return "FSR 3.1";
+  return "Off";
+}
+
+function modeLabel(value: UpscalerMode): string {
+  switch (value) {
+    case "performance":
+      return "Perf";
+    case "balanced":
+      return "Balanced";
+    case "quality":
+      return "Quality";
+    case "dlaa":
+      return "DLAA";
+  }
+  return "";
+}
+
+function frameGenLabel(value: FrameGen): string {
+  return value === "fsr" ? "2x FSR" : "Off";
+}
+
 // ---------------------------------------------------------------------------
 // State
 
@@ -55,112 +101,253 @@ let runtime: RuntimeStatus | null = null;
 let runningPid: number | null = null;
 let detected: string | null = null;
 let gameWarnings: string[] = [];
+let crash: CrashDiagnosis | null = null;
 let busy = false;
+
+let clock: number | undefined;
+let runningSince: number | null = null;
 let toastTimer: number | undefined;
 
-const $hwPill = el("hw-pill");
-const $notice = el("notice");
+// ---------------------------------------------------------------------------
+// Elements
+
+const $hwGpu = el("hw-gpu");
+const $hwVram = el("hw-vram");
+const $hwCpu = el("hw-cpu");
+const $hwRam = el("hw-ram");
+const $tierChip = el("tier-chip");
+
+const $gameAttached = el("game-attached");
+const $gameEmpty = el("game-empty");
+const $gameName = el("game-name");
+const $detectedBtn = el<HTMLButtonElement>("detected-btn");
+const $detectedName = el("detected-name");
 const $attachExe = el<HTMLButtonElement>("attach-exe");
 const $attachFolder = el<HTMLButtonElement>("attach-folder");
-const $dropzone = el("dropzone");
-const $gameEmpty = el("game-empty");
-const $gameFound = el("game-found");
-const $gameName = el("game-name");
-const $gameWarning = el("game-warning");
-const $detectedRow = el("detected-row");
-const $detectedText = el("detected-text");
-const $useDetected = el<HTMLButtonElement>("use-detected");
 const $changeGame = el<HTMLButtonElement>("change-game");
-const $tierBadge = el("tier-badge");
-const $planHint = el("plan-hint");
+
+const $banners = el("banners");
+const $tileDisplay = el("tile-display");
+const $tileDisplayNote = el("tile-display-note");
+const $tileFramegen = el("tile-framegen");
+const $tileFramegenNote = el("tile-framegen-note");
+const $tileVram = el("tile-vram");
+const $tileVramNote = el("tile-vram-note");
+const $tileRuntimes = el("tile-runtimes");
+const $tileRuntimesNote = el("tile-runtimes-note");
+
+const $status = el("status");
 const $play = el<HTMLButtonElement>("play");
 const $stop = el<HTMLButtonElement>("stop");
-const $status = el("status");
+const $elapsed = el("elapsed");
 const $progress = el("progress");
 const $bar = el("bar");
-const $tips = el("tips");
-const $quick = el("quick");
+
+const $segList = el("seg-list");
+const $sharpen = el<HTMLInputElement>("sharpen");
+const $sharpenValue = el<HTMLOutputElement>("sharpen-value");
 const $reset = el<HTMLButtonElement>("reset");
-const $drawerToggle = el<HTMLButtonElement>("drawer-toggle");
-const $drawerBody = el("drawer-body");
+const $profileNote = el("profile-note");
+
+const $runtimeList = el("runtime-list");
+const $verifyRuntimes = el<HTMLButtonElement>("verify-runtimes");
+const $openSaves = el<HTMLButtonElement>("open-saves");
+const $backupSaves = el<HTMLButtonElement>("backup-saves");
+const $openLogs = el<HTMLButtonElement>("open-logs");
+const $exportLog = el<HTMLButtonElement>("export-log");
+const $clearCache = el<HTMLButtonElement>("clear-cache");
+const $clearConfirm = el("clear-confirm");
+const $clearYes = el<HTMLButtonElement>("clear-yes");
+const $clearNo = el<HTMLButtonElement>("clear-no");
+const $preview = el<HTMLDetailsElement>("preview");
+const $previewCount = el("preview-count");
 const $previewCommand = el("preview-command");
 const $previewEnv = el("preview-env");
-const $envCount = el("env-count");
-const $crash = el("crash");
-const $crashTitle = el("crash-title");
-const $crashCause = el("crash-cause");
-const $crashFix = el("crash-fix");
-const $crashAction = el<HTMLButtonElement>("crash-action");
+
 const $toast = el("toast");
+
+const $navItems = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-item"));
+const $tabPanels = Array.from(document.querySelectorAll<HTMLElement>(".tab-panel"));
+const $gotoButtons = Array.from(document.querySelectorAll<HTMLElement>("[data-goto]"));
+
+// ---------------------------------------------------------------------------
+// Navigation
+
+function setTab(tab: Tab): void {
+  for (const item of $navItems) {
+    const active = item.dataset.tab === tab;
+    item.classList.toggle("active", active);
+    item.setAttribute("aria-current", active ? "page" : "false");
+  }
+  for (const panel of $tabPanels) {
+    panel.classList.toggle("hidden", panel.id !== TAB_PANELS[tab]);
+  }
+  if (tab === "system") void loadPreview();
+}
 
 // ---------------------------------------------------------------------------
 // Rendering
 
 function renderHardware(): void {
   if (!hardware) return;
-  const tier = plan ? ` · Auto: ${plan.tierBadge}` : "";
-  text($hwPill, `${hardware.gpuName} · ${vramGb(hardware)}${tier}`);
-}
-
-function renderNotices(): void {
-  const warning = plan?.experimentalGpuWarning ?? null;
-  text($notice, warning ?? "");
-  show($notice, warning !== null);
-
-  const notes = plan?.notes ?? [];
-  if (notes.length === 0) {
-    show($tips, false);
-  } else {
-    $tips.replaceChildren(
-      ...notes.map((note) => {
-        const line = document.createElement("p");
-        line.textContent = note;
-        return line;
-      }),
-    );
-    show($tips, true);
-  }
+  text($hwGpu, hardware.gpuName || "Unknown GPU");
+  text($hwVram, hardware.vramMb > 0 ? vramGb(hardware) : "unknown");
+  text($hwCpu, `${hardware.cpuThreads} threads`);
+  text($hwRam, hardware.systemRamGb > 0 ? `${hardware.systemRamGb} GB` : "unknown");
+  text($tierChip, plan ? TIER_LABELS[plan.tier] : "AUTO PROFILE");
 }
 
 function renderGame(): void {
   const attached = config?.game_exe ?? null;
   if (attached) {
     text($gameName, baseName(attached));
-    show($gameFound, true);
+    show($gameAttached, true);
     show($gameEmpty, false);
   } else {
-    show($gameFound, false);
+    show($gameAttached, false);
     show($gameEmpty, true);
-    if (detected) {
-      text($detectedText, `Found ${baseName(detected)} on this PC.`);
-      show($detectedRow, true);
-    } else {
-      show($detectedRow, false);
-    }
   }
-  if (gameWarnings.length > 0) {
-    text($gameWarning, gameWarnings.join(" "));
-    show($gameWarning, true);
+  if (detected && !attached) {
+    text($detectedName, baseName(detected));
+    show($detectedBtn, true);
   } else {
-    show($gameWarning, false);
+    show($detectedBtn, false);
   }
 }
 
-function renderPlay(): void {
-  const attached = config?.game_exe != null;
-  if (plan) {
-    text($tierBadge, plan.tierBadge);
-    text($planHint, `${plan.vramSavingsHint} · Stream budget ${plan.streamBudgetMb} MB`);
+function banner(value: string): HTMLElement {
+  const node = document.createElement("div");
+  node.className = "banner";
+  const mark = document.createElement("span");
+  mark.className = "banner-mark";
+  mark.textContent = "!";
+  const line = document.createElement("p");
+  line.textContent = value;
+  node.append(mark, line);
+  return node;
+}
+
+function crashActionLabel(action: CrashDiagnosis["action"]): string {
+  switch (action) {
+    case "openLogs":
+      return "Open Logs";
+    case "verifyGame":
+      return "Change Game File";
+    case "provisionRuntimes":
+    case "installVcRuntime":
+    case "updateDriver":
+    case "freeMemory":
+    case "freeDisk":
+      return "Re-verify Runtimes";
   }
+  return "Re-verify Runtimes";
+}
+
+function crashBanner(diagnosis: CrashDiagnosis): HTMLElement {
+  const node = document.createElement("div");
+  node.className = "banner crash";
+
+  const head = document.createElement("div");
+  head.className = "banner-head";
+  const mark = document.createElement("span");
+  mark.className = "banner-mark";
+  mark.textContent = "!";
+  const title = document.createElement("strong");
+  title.textContent = diagnosis.title;
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "ghost-btn";
+  dismiss.textContent = "Dismiss";
+  dismiss.addEventListener("click", hideCrash);
+  head.append(mark, title, dismiss);
+
+  const cause = document.createElement("p");
+  cause.textContent = diagnosis.cause;
+  const fix = document.createElement("p");
+  fix.className = "banner-fix";
+  fix.textContent = diagnosis.fix;
+
+  const actions = document.createElement("div");
+  actions.className = "banner-actions";
+  const primary = document.createElement("button");
+  primary.type = "button";
+  primary.className = "ghost-btn";
+  primary.textContent = crashActionLabel(diagnosis.action);
+  primary.addEventListener("click", () => void runCrashAction());
+  const exportButton = document.createElement("button");
+  exportButton.type = "button";
+  exportButton.className = "ghost-btn";
+  exportButton.textContent = "Export Anonymized Log";
+  exportButton.addEventListener("click", () => void exportLog());
+  actions.append(primary, exportButton);
+
+  node.append(head, cause, fix, actions);
+  return node;
+}
+
+function renderBanners(): void {
+  const nodes: HTMLElement[] = [];
+  if (crash) nodes.push(crashBanner(crash));
+  if (gameWarnings.length > 0) nodes.push(banner(gameWarnings.join(" ")));
+  if (plan?.experimentalGpuWarning) nodes.push(banner(plan.experimentalGpuWarning));
+  for (const note of plan?.notes ?? []) nodes.push(banner(note));
+  if (runtime?.shaderReplace.warning) nodes.push(banner(runtime.shaderReplace.warning));
+  $banners.replaceChildren(...nodes);
+}
+
+function runtimeCounts(): { ready: number; total: number } {
+  if (!runtime) return { ready: 0, total: 0 };
+  const shaderReady = runtime.shaderReplace.present && runtime.shaderReplace.dxilCount > 0;
+  const total = runtime.packages.length + 1;
+  const ready = runtime.packages.filter((pkg) => pkg.ready).length + (shaderReady ? 1 : 0);
+  return { ready, total };
+}
+
+function renderTiles(): void {
+  if (!plan) return;
+  const upscaler = upscalerLabel(plan.upscaler);
+  const mode = modeLabel(plan.upscalerMode);
+  text($tileDisplay, `${resolutionLabel(plan.resolution)} · ${upscaler}`);
+  text(
+    $tileDisplayNote,
+    plan.upscaler === "off" ? "Upscaling off" : `${mode} · ${plan.upscaler === "dlss" ? "NVIDIA" : "AMD"} path`,
+  );
+
+  text($tileFramegen, frameGenLabel(plan.frameGen));
+  text($tileFramegenNote, plan.frameGen === "fsr" ? "Generated frames on" : "Native frames only");
+
+  text($tileVram, TIER_LABELS[plan.tier]);
+  text($tileVramNote, `Stream ${plan.streamBudgetMb} MB`);
+
+  const counts = runtimeCounts();
+  text($tileRuntimes, `${counts.ready}/${counts.total} Ready`);
+  text(
+    $tileRuntimesNote,
+    runtime === null
+      ? "Checking packages…"
+      : runtime.ready
+        ? "All required packages verified"
+        : "Setup required",
+  );
+  const runtimeTile = $tileRuntimes.closest<HTMLElement>(".tile");
+  runtimeTile?.classList.toggle("tone-ok", runtime !== null && counts.ready === counts.total);
+  runtimeTile?.classList.toggle("tone-warn", runtime !== null && counts.ready !== counts.total);
+}
+
+function renderPlayActions(): void {
+  const attached = config?.game_exe != null;
+  const running = runningPid !== null;
   const needsSetup = runtime !== null && !runtime.ready;
-  text($play, needsSetup ? "Setup Runtimes & Play" : "PLAY");
-  $play.disabled = !attached || busy || runningPid !== null;
-  show($stop, runningPid !== null);
-  $stop.disabled = busy;
-  // The shader-replace warning is not fatal; show it beside the game card.
-  if (runtime?.shaderReplace.warning && gameWarnings.length === 0) {
-    text($gameWarning, runtime.shaderReplace.warning);
-    show($gameWarning, true);
+
+  if (running) {
+    show($play, false);
+    show($stop, true);
+    $stop.disabled = busy;
+  } else {
+    show($stop, false);
+    show($play, true);
+    text($play, busy ? "Working…" : needsSetup ? "Setup & Play" : "PLAY");
+    $play.disabled = !attached || busy;
   }
 }
 
@@ -189,25 +376,60 @@ function toast(value: string, isError = false): void {
   toastTimer = window.setTimeout(() => show($toast, false), 6000);
 }
 
-// ---------------------------------------------------------------------------
-// Quick settings
+function updateElapsed(): void {
+  if (runningSince === null) {
+    text($elapsed, "0:00");
+    return;
+  }
+  const seconds = Math.max(0, Math.floor((Date.now() - runningSince) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  text(
+    $elapsed,
+    hours > 0
+      ? `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`
+      : `${minutes}:${String(rest).padStart(2, "0")}`,
+  );
+}
 
-type QuickField =
+function beginClock(): void {
+  if (runningSince === null) runningSince = Date.now();
+  updateElapsed();
+  if (clock !== undefined) window.clearInterval(clock);
+  clock = window.setInterval(updateElapsed, 1000);
+}
+
+function endClock(): void {
+  if (clock !== undefined) {
+    window.clearInterval(clock);
+    clock = undefined;
+  }
+  runningSince = null;
+  text($elapsed, "0:00");
+}
+
+// ---------------------------------------------------------------------------
+// Tuning segments
+
+type SettingField =
   | "resolution"
   | "upscaler"
   | "upscaler_mode"
   | "frame_gen"
   | "console_profile"
   | "prompts"
-  | "no_tearing";
+  | "borderless"
+  | "no_tearing"
+  | "minimize_on_launch";
 
-interface QuickSpec {
-  field: QuickField;
+interface SettingSpec {
+  field: SettingField;
   label: string;
   options: [value: string, label: string][];
 }
 
-const QUICK: QuickSpec[] = [
+const SETTINGS: SettingSpec[] = [
   {
     field: "resolution",
     label: "Resolution",
@@ -222,7 +444,7 @@ const QUICK: QuickSpec[] = [
     label: "Upscaler",
     options: [
       ["dlss", "DLSS"],
-      ["fsr", "FSR 3.1"],
+      ["fsr", "FSR"],
       ["off", "Off"],
     ],
   },
@@ -230,7 +452,7 @@ const QUICK: QuickSpec[] = [
     field: "upscaler_mode",
     label: "Quality",
     options: [
-      ["performance", "Performance"],
+      ["performance", "Perf"],
       ["balanced", "Balanced"],
       ["quality", "Quality"],
       ["dlaa", "DLAA"],
@@ -240,7 +462,7 @@ const QUICK: QuickSpec[] = [
     field: "frame_gen",
     label: "Frame Gen",
     options: [
-      ["fsr", "2× FSR"],
+      ["fsr", "2x FSR"],
       ["off", "Off"],
     ],
   },
@@ -262,6 +484,14 @@ const QUICK: QuickSpec[] = [
     ],
   },
   {
+    field: "borderless",
+    label: "Display",
+    options: [
+      ["borderless", "Borderless"],
+      ["windowed", "Windowed"],
+    ],
+  },
+  {
     field: "no_tearing",
     label: "No-Tearing",
     options: [
@@ -269,62 +499,107 @@ const QUICK: QuickSpec[] = [
       ["off", "Off"],
     ],
   },
+  {
+    field: "minimize_on_launch",
+    label: "Auto-Minimize",
+    options: [
+      ["on", "On"],
+      ["off", "Off"],
+    ],
+  },
 ];
 
-let quickBuilt = false;
+let settingsBuilt = false;
 
-function buildQuick(): void {
-  const nodes: HTMLElement[] = QUICK.map((spec) => {
-    const wrap = document.createElement("label");
-    wrap.className = "field";
-    const caption = document.createElement("span");
-    caption.textContent = spec.label;
-    const select = document.createElement("select");
-    select.id = `quick-${spec.field}`;
-    for (const [value, label] of spec.options) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = label;
-      select.append(option);
+function buildSettings(): void {
+  const nodes = SETTINGS.map((spec) => {
+    const group = document.createElement("div");
+    group.className = "seg-group";
+
+    const label = document.createElement("span");
+    label.className = "seg-label";
+    label.textContent = spec.label;
+
+    const seg = document.createElement("div");
+    seg.className = "seg";
+    seg.dataset.field = spec.field;
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", spec.label);
+
+    for (const [value, caption] of spec.options) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "seg-btn";
+      button.dataset.value = value;
+      button.textContent = caption;
+      seg.append(button);
     }
-    select.addEventListener("change", () => void choose(spec.field, select.value));
-    wrap.append(caption, select);
-    return wrap;
+
+    group.append(label, seg);
+    return group;
   });
-  $quick.replaceChildren(...nodes);
-  quickBuilt = true;
+  $segList.replaceChildren(...nodes);
+  settingsBuilt = true;
 }
 
-function quickValue(field: QuickField): string {
-  if (!plan || !config) return "";
+function currentSetting(field: SettingField): string {
+  if (!config) return "";
   switch (field) {
     case "resolution":
-      return plan.resolution;
+      return plan?.resolution ?? config.resolution ?? "";
     case "upscaler":
-      return plan.upscaler;
+      return plan?.upscaler ?? config.upscaler ?? "";
     case "upscaler_mode":
-      return plan.upscalerMode;
+      return plan?.upscalerMode ?? config.upscaler_mode ?? "";
     case "frame_gen":
-      return plan.frameGen;
+      return plan?.frameGen ?? config.frame_gen ?? "";
     case "console_profile":
-      return plan.consoleProfile;
+      return plan?.consoleProfile ?? config.console_profile ?? "";
     case "prompts":
       return config.prompts ?? "auto";
+    case "borderless":
+      return (config.borderless ?? true) ? "borderless" : "windowed";
     case "no_tearing":
       return (config.no_tearing ?? true) ? "on" : "off";
+    case "minimize_on_launch":
+      return config.minimize_on_launch ? "on" : "off";
+  }
+  return "";
+}
+
+function renderSettings(): void {
+  if (!settingsBuilt) buildSettings();
+  for (const spec of SETTINGS) {
+    const active = currentSetting(spec.field);
+    const seg = $segList.querySelector<HTMLElement>(`.seg[data-field="${spec.field}"]`);
+    for (const button of seg?.querySelectorAll<HTMLButtonElement>(".seg-btn") ?? []) {
+      const on = button.dataset.value === active;
+      button.classList.toggle("active", on);
+      button.setAttribute("aria-pressed", String(on));
+    }
   }
 }
 
-function renderQuick(): void {
-  if (!quickBuilt) buildQuick();
-  for (const spec of QUICK) {
-    const select = el<HTMLSelectElement>(`quick-${spec.field}`);
-    select.value = quickValue(spec.field);
-  }
+function renderSharpening(): void {
+  const value = plan?.sharpening ?? config?.sharpening ?? 0.4;
+  $sharpen.value = String(value);
+  text($sharpenValue, Number(value).toFixed(2));
 }
 
-function assign(field: QuickField, value: string): void {
+function renderProfileNote(): void {
+  if (!plan) {
+    text($profileNote, "Reading the launch profile…");
+    return;
+  }
+  text(
+    $profileNote,
+    `${plan.tierBadge} target · stream budget ${plan.streamBudgetMb} MB · ${resolutionLabel(plan.resolution)} · ${upscalerLabel(plan.upscaler)} ${modeLabel(plan.upscalerMode)} · ${frameGenLabel(plan.frameGen)}`,
+  );
+}
+
+function assign(field: SettingField, value: string): void {
   if (!config) return;
+  config.profile_mode = "custom";
   switch (field) {
     case "resolution":
       config.resolution = value as Resolution;
@@ -344,13 +619,19 @@ function assign(field: QuickField, value: string): void {
     case "prompts":
       config.prompts = value as Prompts;
       break;
+    case "borderless":
+      config.borderless = value === "borderless";
+      break;
     case "no_tearing":
       config.no_tearing = value === "on";
+      break;
+    case "minimize_on_launch":
+      config.minimize_on_launch = value === "on";
       break;
   }
 }
 
-async function choose(field: QuickField, value: string): Promise<void> {
+async function choose(field: SettingField, value: string): Promise<void> {
   assign(field, value);
   await persist();
 }
@@ -360,10 +641,7 @@ async function persist(): Promise<void> {
   try {
     config = await api.saveConfig(config);
     plan = await api.launchPlan();
-    renderHardware();
-    renderNotices();
-    renderPlay();
-    renderQuick();
+    renderAll();
   } catch (error) {
     toast(message(error), true);
   }
@@ -371,6 +649,7 @@ async function persist(): Promise<void> {
 
 async function resetAuto(): Promise<void> {
   if (!config) return;
+  config.profile_mode = "auto";
   config.resolution = null;
   config.upscaler = null;
   config.upscaler_mode = null;
@@ -378,11 +657,57 @@ async function resetAuto(): Promise<void> {
   config.console_profile = null;
   config.prompts = null;
   config.no_tearing = null;
+  config.borderless = null;
+  config.minimize_on_launch = true;
   config.sharpening = null;
   config.frame_rate = null;
-  config.borderless = null;
   await persist();
   toast("Auto-tuned settings restored.");
+}
+
+// ---------------------------------------------------------------------------
+// Runtime list
+
+function runtimeRow(name: string, state: "ok" | "bad" | "muted", pill: string, detail: string): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "runtime-row";
+
+  const label = document.createElement("span");
+  label.className = "runtime-name";
+  label.textContent = name;
+  if (detail) label.title = detail;
+
+  const status = document.createElement("span");
+  status.className = `pill ${state}`;
+  status.textContent = pill;
+
+  row.append(label, status);
+  return row;
+}
+
+function renderRuntime(): void {
+  if (!runtime) {
+    $runtimeList.replaceChildren();
+    return;
+  }
+  const nodes: HTMLElement[] = [];
+  for (const pkg of runtime.packages) {
+    const state = pkg.ready ? "ok" : pkg.required ? "bad" : "muted";
+    const pill = pkg.ready ? "Ready" : pkg.required ? "Missing" : "Optional";
+    const detail = pkg.missing.length > 0 ? `Missing: ${pkg.missing.join(", ")}` : pkg.detail;
+    nodes.push(runtimeRow(pkg.title, state, pill, detail));
+  }
+  const shader = runtime.shaderReplace;
+  const shaderReady = shader.present && shader.dxilCount > 0;
+  nodes.push(
+    runtimeRow(
+      "Shader Pack",
+      shaderReady ? "ok" : "bad",
+      shaderReady ? "Ready" : "Missing",
+      shader.warning ?? `${shader.dxilCount} pre-translated shaders`,
+    ),
+  );
+  $runtimeList.replaceChildren(...nodes);
 }
 
 // ---------------------------------------------------------------------------
@@ -393,9 +718,10 @@ async function attach(path: string): Promise<void> {
     const attachment = await api.attachGame(path);
     gameWarnings = attachment.warnings;
     config = await api.loadConfig();
+    plan = await api.launchPlan();
     detected = null;
-    renderGame();
-    renderPlay();
+    crash = null;
+    renderAll();
     toast(`Attached ${baseName(attachment.exe)}.`);
   } catch (error) {
     toast(message(error), true);
@@ -425,11 +751,11 @@ async function watchDrops(): Promise<void> {
   await getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
     if (payload.type === "enter" || payload.type === "over") {
-      $dropzone.classList.add("over");
+      document.body.classList.add("dragging");
     } else if (payload.type === "leave") {
-      $dropzone.classList.remove("over");
+      document.body.classList.remove("dragging");
     } else if (payload.type === "drop") {
-      $dropzone.classList.remove("over");
+      document.body.classList.remove("dragging");
       const first = payload.paths[0];
       if (first) void attach(first);
     }
@@ -445,17 +771,20 @@ async function play(): Promise<void> {
     return;
   }
   busy = true;
-  renderPlay();
+  renderPlayActions();
   try {
     if (!runtime?.ready) {
-      setStatus("Checking runtimes…");
+      setStatus("Setting up runtimes…");
       setProgress(0);
       runtime = await api.provisionRuntimes();
-      renderPlay();
+      renderRuntime();
+      renderTiles();
+      renderBanners();
     }
     setProgress(null);
     setStatus("Starting the game…");
     runningPid = await api.launchGame();
+    beginClock();
     setStatus("Launching…");
   } catch (error) {
     setProgress(null);
@@ -463,7 +792,7 @@ async function play(): Promise<void> {
     toast(message(error), true);
   } finally {
     busy = false;
-    renderPlay();
+    renderPlayActions();
   }
 }
 
@@ -471,38 +800,23 @@ async function stop(): Promise<void> {
   try {
     await api.stopGame();
     runningPid = null;
+    endClock();
     setStatus("Stopped.");
-    renderPlay();
+    renderPlayActions();
   } catch (error) {
     toast(message(error), true);
   }
 }
 
-function showCrash(diagnosis: CrashDiagnosis): void {
-  text($crashTitle, diagnosis.title);
-  text($crashCause, diagnosis.cause);
-  text($crashFix, diagnosis.fix);
-  const action = diagnosis.action;
-  if (action === "openLogs") {
-    text($crashAction, "Open Logs");
-  } else if (action === "provisionRuntimes") {
-    text($crashAction, "Re-verify Runtimes");
-  } else if (action === "verifyGame") {
-    text($crashAction, "Change Game File");
-  } else {
-    text($crashAction, "Re-verify Runtimes");
-  }
-  $crash.dataset.action = action;
-  show($crash, true);
-}
-
 function hideCrash(): void {
-  show($crash, false);
+  crash = null;
+  renderBanners();
 }
 
 async function runCrashAction(): Promise<void> {
-  const action = $crash.dataset.action;
+  const action = crash?.action;
   hideCrash();
+  if (!action) return;
   if (action === "openLogs") {
     await openFolder("logs");
   } else if (action === "verifyGame") {
@@ -518,6 +832,7 @@ async function watchEvents(): Promise<void> {
     setStatus(`Setting up ${progress.title}… ${progress.percent}%`);
     setProgress(progress.percent);
   });
+
   await listen<GameEvent>("game-event", (event) => {
     const game = event.payload;
     if (game.kind === "warmingShaders") {
@@ -525,24 +840,30 @@ async function watchEvents(): Promise<void> {
       setStatus(`Warming shaders… ${game.done} / ${game.total}`);
       setProgress(percent);
     } else if (game.kind === "running") {
+      if (runningPid === null) runningPid = -1;
       setProgress(null);
+      beginClock();
       setStatus("Running · press F9 in-game for the HUD");
+      renderPlayActions();
     } else if (game.kind === "exited") {
       runningPid = null;
+      endClock();
       setProgress(null);
-      renderPlay();
       if (game.diagnosis) {
-        showCrash(game.diagnosis);
+        crash = game.diagnosis;
         setStatus("The game stopped early.");
       } else {
+        crash = null;
         setStatus("Game closed.");
       }
+      renderBanners();
+      renderPlayActions();
     }
   });
 }
 
 // ---------------------------------------------------------------------------
-// Advanced & support
+// System and maintenance
 
 async function openFolder(which: "logs" | "data" | "cache" | "game"): Promise<void> {
   try {
@@ -561,13 +882,26 @@ async function exportLog(): Promise<void> {
   }
 }
 
+async function backupSaves(): Promise<void> {
+  try {
+    const result = await api.backupSaves();
+    const count = result.files === 1 ? "1 file" : `${result.files} files`;
+    toast(`Backed up ${count} to ${result.folder}.`);
+  } catch (error) {
+    toast(message(error), true);
+  }
+}
+
 async function verifyRuntimes(): Promise<void> {
   try {
     setStatus("Re-verifying runtimes…");
     setProgress(0);
     runtime = await api.provisionRuntimes();
     setProgress(null);
-    renderPlay();
+    renderRuntime();
+    renderTiles();
+    renderBanners();
+    renderPlayActions();
     toast(runtime.ready ? "Runtimes are ready." : "Some runtimes are still missing; see the log.");
   } catch (error) {
     setProgress(null);
@@ -576,13 +910,9 @@ async function verifyRuntimes(): Promise<void> {
 }
 
 async function clearCache(): Promise<void> {
-  const yes = await confirm(
-    "Clear the shader cache? The next launch rebuilds it, which can take a few minutes.",
-    { title: "Clear Shader Cache", kind: "warning" },
-  );
-  if (!yes) return;
   try {
     await api.clearCache();
+    show($clearConfirm, false);
     toast("Shader cache cleared.");
   } catch (error) {
     toast(message(error), true);
@@ -592,37 +922,32 @@ async function clearCache(): Promise<void> {
 async function loadPreview(): Promise<void> {
   try {
     const preview = await api.launchPreview();
-    const command = preview.command ?? "";
-    text($previewCommand, command);
+    text($previewCommand, preview.command ?? "");
     const entries = Object.entries(preview).filter(([key]) => key !== "command");
-    text($envCount, String(entries.length));
-    const lines = entries.map(([key, value]) => `${key}=${value}`);
-    text($previewEnv, lines.join("\n"));
+    text($previewCount, `${entries.length} env`);
+    text($previewEnv, entries.map(([key, value]) => `${key}=${value}`).join("\n"));
   } catch (error) {
     text($previewCommand, message(error));
   }
 }
 
-function toggleDrawer(): void {
-  const openNow = $drawerBody.classList.contains("hidden");
-  show($drawerBody, openNow);
-  $drawerToggle.classList.toggle("open", openNow);
-  $drawerToggle.setAttribute("aria-expanded", String(openNow));
-  if (openNow) void loadPreview();
-}
-
 // ---------------------------------------------------------------------------
-// Boot
+// Boot and wiring
 
 function renderAll(): void {
   renderHardware();
-  renderNotices();
   renderGame();
-  renderPlay();
-  renderQuick();
+  renderBanners();
+  renderTiles();
+  renderPlayActions();
+  renderSettings();
+  renderSharpening();
+  renderProfileNote();
+  renderRuntime();
 }
 
 async function boot(): Promise<void> {
+  setTab("play");
   try {
     await watchEvents();
   } catch (error) {
@@ -634,18 +959,20 @@ async function boot(): Promise<void> {
     plan = await api.launchPlan();
     runtime = await api.runtimeStatus();
     runningPid = await api.runningPid();
-    if (!config.game_exe) {
-      detected = await api.detectGame();
-    }
+    if (!config.game_exe) detected = await api.detectGame();
     renderAll();
-    if (runningPid !== null) setStatus("Running · press F9 in-game for the HUD.");
-    setStatus(
-      config.game_exe
-        ? runtime.ready
-          ? "Ready. Press PLAY."
-          : "Press Setup Runtimes & Play: missing DLLs are fetched and verified first."
-        : "Attach the game to begin.",
-    );
+    if (runningPid !== null) {
+      beginClock();
+      setStatus("Running · press F9 in-game for the HUD.");
+    } else {
+      setStatus(
+        config.game_exe
+          ? runtime.ready
+            ? "Ready. Press PLAY."
+            : "Press Setup & Play: missing runtimes are fetched and verified first."
+          : "Attach the game to begin.",
+      );
+    }
   } catch (error) {
     toast(message(error), true);
     setStatus("The launcher could not read this PC's hardware.");
@@ -657,23 +984,60 @@ async function boot(): Promise<void> {
   }
 }
 
+$navItems.forEach((item) => {
+  item.addEventListener("click", () => {
+    const tab = item.dataset.tab as Tab | undefined;
+    if (tab) setTab(tab);
+  });
+});
+
+$gotoButtons.forEach((node) => {
+  node.addEventListener("click", () => {
+    const tab = node.dataset.goto as Tab | undefined;
+    if (tab) setTab(tab);
+  });
+});
+
+$segList.addEventListener("click", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const button = target.closest<HTMLButtonElement>(".seg-btn");
+  const seg = button?.closest<HTMLElement>(".seg");
+  const field = seg?.dataset.field as SettingField | undefined;
+  const value = button?.dataset.value;
+  if (field && value) void choose(field, value);
+});
+
+$sharpen.addEventListener("input", () => {
+  text($sharpenValue, Number($sharpen.value).toFixed(2));
+});
+
+$sharpen.addEventListener("change", () => {
+  if (!config) return;
+  config.sharpening = Number($sharpen.value);
+  config.profile_mode = "custom";
+  void persist();
+});
+
 $attachExe.addEventListener("click", () => void pickExe());
 $attachFolder.addEventListener("click", () => void pickFolder());
 $changeGame.addEventListener("click", () => void pickExe());
-$useDetected.addEventListener("click", () => {
+$detectedBtn.addEventListener("click", () => {
   if (detected) void attach(detected);
 });
 $play.addEventListener("click", () => void play());
 $stop.addEventListener("click", () => void stop());
 $reset.addEventListener("click", () => void resetAuto());
-$drawerToggle.addEventListener("click", toggleDrawer);
-el("open-saves").addEventListener("click", () => void openFolder("data"));
-el("open-logs").addEventListener("click", () => void openFolder("logs"));
-el("export-log").addEventListener("click", () => void exportLog());
-el("verify-runtimes").addEventListener("click", () => void verifyRuntimes());
-el("clear-cache").addEventListener("click", () => void clearCache());
-el("crash-dismiss").addEventListener("click", hideCrash);
-el("crash-export").addEventListener("click", () => void exportLog());
-$crashAction.addEventListener("click", () => void runCrashAction());
+$verifyRuntimes.addEventListener("click", () => void verifyRuntimes());
+$openSaves.addEventListener("click", () => void openFolder("data"));
+$backupSaves.addEventListener("click", () => void backupSaves());
+$openLogs.addEventListener("click", () => void openFolder("logs"));
+$exportLog.addEventListener("click", () => void exportLog());
+$clearCache.addEventListener("click", () => show($clearConfirm, true));
+$clearNo.addEventListener("click", () => show($clearConfirm, false));
+$clearYes.addEventListener("click", () => void clearCache());
+$preview.addEventListener("toggle", () => {
+  if ($preview.open) void loadPreview();
+});
 
 void boot();

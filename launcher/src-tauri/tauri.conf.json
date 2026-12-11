@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "SIIXSEEEVEN v1.0",
-        "width": 1080,
-        "height": 720,
-        "minWidth": 900,
-        "minHeight": 620,
+        "width": 960,
+        "height": 620,
+        "minWidth": 860,
+        "minHeight": 560,
         "resizable": true,
         "fullscreen": false,
         "center": true

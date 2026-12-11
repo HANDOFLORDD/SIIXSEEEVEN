@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -58,6 +59,109 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Copy a save tree, counting the files. Folders are created as they are met,
+/// so an empty save folder still produces a usable backup folder.
+fn copy_tree(from: &Path, to: &Path, files: &mut usize) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target, files)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+            *files += 1;
+        }
+    }
+    Ok(())
+}
+
+/// `YYYYMMDD-HHMMSS` in the machine's local time (UTC where that API is not
+/// available), so save backups sort by name.
+fn local_stamp() -> String {
+    #[cfg(windows)]
+    {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        utc_stamp(seconds)
+    }
+}
+
+/// Unix seconds to UTC `YYYYMMDD-HHMMSS` (the non-Windows fallback).
+#[cfg(not(windows))]
+fn utc_stamp(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3_600,
+        (rest % 3_600) / 60,
+        rest % 60
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavesBackup {
+    pub files: usize,
+    /// Relative to `data\`, so the UI never shows the profile path.
+    pub folder: String,
+}
+
+/// Copy `data\7952987A\storage` into `data\backups\saves-<stamp>`.
+fn backup_saves_in(paths: &AppPaths) -> Result<SavesBackup, String> {
+    let source = paths
+        .data_dir
+        .join(settings::SETTINGS_FOLDER)
+        .join("storage");
+    if !source.is_dir() {
+        return Err("No save data has been written yet.".to_owned());
+    }
+    let backups = paths.data_dir.join("backups");
+    fs::create_dir_all(&backups)
+        .map_err(|error| format!("Creating the backups folder: {error}"))?;
+    let stem = format!("saves-{}", local_stamp());
+    let mut name = stem.clone();
+    let mut suffix = 1;
+    while backups.join(&name).exists() {
+        name = format!("{stem}-{suffix}");
+        suffix += 1;
+    }
+    let target = backups.join(&name);
+    let mut files = 0;
+    copy_tree(&source, &target, &mut files)
+        .map_err(|error| format!("Copying the save files: {error}"))?;
+    Ok(SavesBackup {
+        files,
+        folder: format!("backups/{name}"),
+    })
 }
 
 #[tauri::command]
@@ -172,12 +276,25 @@ pub fn launch_game(app: AppHandle, state: State<'_, AppState>) -> Result<u32, St
     let log_path = process::rotate_logs(&state.paths.logs_dir)
         .map_err(|error| format!("Preparing logs\\play.log: {error}"))?;
 
+    let minimize_on_launch = config.minimize_on_launch;
     let events = app.clone();
     let emit = move |event: GameEvent| {
-        if matches!(&event, GameEvent::Exited { .. })
-            && let Some(state) = events.try_state::<AppState>()
-        {
-            *lock(&state.running) = None;
+        match &event {
+            GameEvent::Running if minimize_on_launch => {
+                if let Some(window) = events.get_webview_window("main") {
+                    let _ = window.minimize();
+                }
+            }
+            GameEvent::Exited { .. } => {
+                if minimize_on_launch && let Some(window) = events.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                if let Some(state) = events.try_state::<AppState>() {
+                    *lock(&state.running) = None;
+                }
+            }
+            _ => {}
         }
         let _ = events.emit(GAME_EVENT, &event);
     };
@@ -251,6 +368,11 @@ pub fn clear_cache(state: State<'_, AppState>) -> Result<(), String> {
     }
     fs::create_dir_all(cache).map_err(|error| format!("Recreating the cache: {error}"))?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn backup_saves(state: State<'_, AppState>) -> Result<SavesBackup, String> {
+    backup_saves_in(&state.paths)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,6 +452,7 @@ pub fn run() {
             stop_game,
             export_anonymized_log,
             clear_cache,
+            backup_saves,
             open_folder,
             launch_preview,
         ])
@@ -362,5 +485,53 @@ mod tests {
             lock(&state.config).upscaler,
             Some(crate::config::Upscaler::Fsr)
         );
+    }
+
+    #[test]
+    fn backup_saves_copies_the_storage_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve_with(dir.path(), true, None);
+        paths.ensure_layout().unwrap();
+        let storage = paths
+            .data_dir
+            .join(crate::settings::SETTINGS_FOLDER)
+            .join("storage");
+        fs::create_dir_all(storage.join("nested")).unwrap();
+        fs::write(storage.join("slot1.sav"), b"one").unwrap();
+        fs::write(storage.join("nested").join("slot2.sav"), b"two").unwrap();
+
+        let first = backup_saves_in(&paths).unwrap();
+        assert_eq!(first.files, 2);
+        assert!(first.folder.starts_with("backups/saves-"));
+        let target = paths.data_dir.join(&first.folder);
+        assert_eq!(fs::read(target.join("slot1.sav")).unwrap(), b"one");
+        assert_eq!(
+            fs::read(target.join("nested").join("slot2.sav")).unwrap(),
+            b"two"
+        );
+
+        // A same-second second backup must not overwrite the first.
+        let second = backup_saves_in(&paths).unwrap();
+        assert_ne!(second.folder, first.folder);
+        assert_eq!(second.files, 2);
+    }
+
+    #[test]
+    fn backup_saves_without_data_is_a_friendly_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve_with(dir.path(), true, None);
+        paths.ensure_layout().unwrap();
+        let error = backup_saves_in(&paths).unwrap_err();
+        assert!(error.contains("No save data"));
+        assert!(!error.contains("Users"));
+    }
+
+    #[test]
+    fn save_stamps_have_the_backup_shape() {
+        let stamp = local_stamp();
+        assert_eq!(stamp.len(), 15);
+        assert_eq!(&stamp[8..9], "-");
+        assert!(stamp[..8].chars().all(|c| c.is_ascii_digit()));
+        assert!(stamp[9..].chars().all(|c| c.is_ascii_digit()));
     }
 }

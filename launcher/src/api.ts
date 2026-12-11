@@ -40,6 +40,7 @@ export interface UserConfig {
   console_profile: ConsoleProfile | null;
   borderless: boolean | null;
   no_tearing: boolean | null;
+  minimize_on_launch: boolean;
   prompts: Prompts | null;
   frame_rate: number | null;
   extra_env: Record<string, string>;
@@ -100,6 +101,11 @@ export interface GameAttachment {
   warnings: string[];
 }
 
+export interface SavesBackup {
+  files: number;
+  folder: string;
+}
+
 export type CrashAction =
   | "provisionRuntimes"
   | "installVcRuntime"
@@ -136,6 +142,7 @@ export const api = {
   stopGame: () => invoke<void>("stop_game"),
   exportAnonymizedLog: () => invoke<string>("export_anonymized_log"),
   clearCache: () => invoke<void>("clear_cache"),
+  backupSaves: () => invoke<SavesBackup>("backup_saves"),
   openFolder: (which: "logs" | "data" | "cache" | "game") =>
     invoke<{ opened: string }>("open_folder", { which }),
   launchPreview: () => invoke<Record<string, string>>("launch_preview"),
