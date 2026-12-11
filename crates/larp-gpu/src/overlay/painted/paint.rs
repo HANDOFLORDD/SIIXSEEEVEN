@@ -17,7 +17,12 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
+// Palette (sRGB 0..255), the settings menu's, with SIIXSEEEVEN's pink on the small panel.
 pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
 pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
+/// SIIXSEEEVEN's accent pink (`#fd74af`): frame generation while it runs.
 pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+/// The small panel's micro-tag: a muted pink, quieter than a label.
+pub(super) const O_TAG: [u8; 3] = [158, 112, 139];
+/// What is off or not known yet (frame generation off).
+pub(super) const O_MUTED: [u8; 3] = [140, 134, 150];

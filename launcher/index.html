@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>SIIXSEEEVEN v1.0</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="top">
+        <div class="wordmark">
+          <span class="mark">SIIXSEEEVEN</span><span class="ver">v1.0</span>
+        </div>
+        <div class="hw-pill" id="hw-pill" title="Detected hardware">Detecting hardware…</div>
+      </header>
+
+      <div class="notice hidden" id="notice" role="status"></div>
+
+      <main class="stack">
+        <section class="card step" id="game-card">
+          <div class="step-no">1</div>
+          <div class="step-body">
+            <h2>Game file</h2>
+            <p class="hint">
+              Attach <code>game_scarlett_master.exe</code>, or the folder that holds it.
+            </p>
+
+            <div id="game-empty">
+              <div class="row wrap">
+                <button class="btn" id="attach-exe">Attach game .exe</button>
+                <button class="btn ghost" id="attach-folder">Choose folder</button>
+              </div>
+              <div class="dropzone" id="dropzone">
+                <span>Drop the game .exe or its folder here</span>
+              </div>
+              <div class="detected hidden" id="detected-row">
+                <span class="hint" id="detected-text"></span>
+                <button class="link" id="use-detected">Use detected game</button>
+              </div>
+            </div>
+
+            <div class="found hidden" id="game-found">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="filename" id="game-name"></span>
+              <button class="link" id="change-game">Change</button>
+            </div>
+            <div class="warn hidden" id="game-warning"></div>
+          </div>
+        </section>
+
+        <section class="card step play-card">
+          <div class="step-no">2</div>
+          <div class="step-body">
+            <div class="row between">
+              <h2>Play</h2>
+              <div class="tier" id="tier-badge"></div>
+            </div>
+            <p class="hint" id="plan-hint"></p>
+
+            <div class="play-row">
+              <button class="btn play" id="play" disabled>PLAY</button>
+              <button class="btn danger hidden" id="stop">Stop</button>
+            </div>
+
+            <div class="progress hidden" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div class="bar" id="bar"></div>
+            </div>
+            <div class="status" id="status">Attach the game to begin.</div>
+            <div class="warn hidden" id="tips"></div>
+          </div>
+        </section>
+
+        <section class="card quick">
+          <div class="row between">
+            <h2>Quick settings</h2>
+            <button class="link" id="reset">Reset Auto</button>
+          </div>
+          <div class="grid" id="quick"></div>
+        </section>
+
+        <section class="card drawer">
+          <button class="drawer-head" id="drawer-toggle" aria-expanded="false" aria-controls="drawer-body">
+            <span>Advanced &amp; Support</span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <div class="drawer-body hidden" id="drawer-body">
+            <div class="adv-block">
+              <h3>Launch preview</h3>
+              <p class="hint">Read-only: exactly what the PLAY button will start.</p>
+              <pre class="command" id="preview-command">…</pre>
+              <details class="env">
+                <summary>Environment (<span id="env-count">0</span>)</summary>
+                <pre class="env-list" id="preview-env"></pre>
+              </details>
+            </div>
+
+            <div class="adv-block">
+              <h3>Maintenance</h3>
+              <div class="row wrap">
+                <button class="btn ghost" id="open-saves">Open Saves</button>
+                <button class="btn ghost" id="open-logs">Open Logs</button>
+                <button class="btn ghost" id="export-log">Export Anonymized Log</button>
+                <button class="btn ghost" id="verify-runtimes">Re-verify Runtimes</button>
+                <button class="btn ghost danger-text" id="clear-cache">Clear Shader Cache</button>
+              </div>
+            </div>
+
+            <div class="adv-block" id="credits">
+              <h3>About &amp; Credits</h3>
+              <p class="hint">
+                SIIXSEEEVEN v1.0 is an independent, minimal front-end for the
+                <strong>larp</strong> runtime. No game files are included.
+              </p>
+              <ul class="credits-list">
+                <li><strong>larpcity/larp</strong> — the runtime, GPL-3.0-or-later.</li>
+                <li><strong>skuza-oss/vodka</strong> — launcher research and runtime mirrors, GPL-3.0-or-later.</li>
+                <li><strong>Microsoft</strong> — Direct3D 12 Agility SDK (auto-downloaded).</li>
+                <li><strong>AMD</strong> — FidelityFX SDK / FSR 3.1 (auto-downloaded).</li>
+                <li><strong>NVIDIA</strong> — DLSS (auto-downloaded, not redistributed).</li>
+                <li><strong>SDL3</strong> — controller support for the runtime.</li>
+              </ul>
+              <p class="hint small">
+                Proprietary DLLs are downloaded from their vendors' official releases on first
+                use, checked against pinned SHA-256 values, and never shipped in this archive.
+              </p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="foot">
+        <span>SIIXSEEEVEN v1.0</span>
+        <span>Press <kbd>F9</kbd> in-game for the HUD</span>
+      </footer>
+    </div>
+
+    <div class="crash hidden" id="crash" role="alert">
+      <div class="crash-head">
+        <span class="crash-mark">!</span>
+        <strong id="crash-title">The game stopped early</strong>
+        <button class="link" id="crash-dismiss">Dismiss</button>
+      </div>
+      <p id="crash-cause"></p>
+      <p class="crash-fix" id="crash-fix"></p>
+      <div class="row wrap">
+        <button class="btn ghost" id="crash-action">Re-verify Runtimes</button>
+        <button class="btn ghost" id="crash-export">Export Anonymized Log</button>
+      </div>
+    </div>
+
+    <div class="toast hidden" id="toast" role="status"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

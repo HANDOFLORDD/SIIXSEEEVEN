@@ -1,0 +1,58 @@
+SIIXSEEEVEN v1.0 - third-party notices
+======================================
+
+SIIXSEEEVEN v1.0 is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. See LICENSE for the full text. There is NO WARRANTY.
+
+larp (the runtime)
+------------------
+SIIXSEEEVEN launches larp, which is distributed under the
+GPL-3.0-or-later. Upstream project: https://github.com/larpcity/larp
+The packaged bin\larp.exe is built from the frozen v1.0 tag of that project
+with only the F9 HUD polish applied. Its complete corresponding source is the
+upstream repository at that tag plus that single overlay change; the launcher
+ships no engine source modifications.
+
+vodka
+-----
+Launcher research and runtime mirror patterns were studied in the
+GPL-3.0-or-later project https://github.com/skuza-oss/vodka. No vodka source
+is included in this archive.
+
+Tauri and Rust crates
+---------------------
+The launcher is built with Tauri (MIT OR Apache-2.0) and Rust crates that are
+predominantly MIT OR Apache-2.0 licensed. Their license texts are available
+from their upstream repositories and crates.io packages. The full dependency
+graph is recorded in launcher/src-tauri/Cargo.lock in the source repository.
+
+Microsoft Direct3D 12 Agility SDK
+---------------------------------
+Not redistributed here. When a required D3D12Core.dll is missing it is
+downloaded from Microsoft's official NuGet package, verified against a pinned
+SHA-256 value, and installed into bin\D3D12\. Microsoft's license terms apply.
+
+AMD FidelityFX SDK / FSR 3.1
+----------------------------
+Not redistributed here. The FidelityFX loader, upscaler and frame-generation
+DLLs are downloaded from AMD's official signed binaries, verified against
+pinned SHA-256 values, and installed into bin\fsr\. AMD's license terms apply.
+
+NVIDIA DLSS
+-----------
+Not redistributed here. nvngx_dlss.dll is downloaded from NVIDIA's official
+release channel on NVIDIA systems, verified against a pinned SHA-256 value,
+and installed into bin\dlss\. NVIDIA's license terms apply.
+
+SDL3
+----
+SDL3 is zlib licensed. When it is missing, SDL3.dll is downloaded from the
+official SDL release, verified against a pinned SHA-256 value, and installed
+into bin\. XInput controllers work without it.
+
+Game assets
+-----------
+No game executables, saves, shader caches, logos or other game content are
+included. Users must own and supply their own copy of the title.

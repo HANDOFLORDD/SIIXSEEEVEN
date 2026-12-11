@@ -1,3 +1,7 @@
 /target
 **/*.rs.bk
 
+# SIIXSEEEVEN v1.0 release packaging (never committed).
+/dist/
+/target-dist/
+node_modules/

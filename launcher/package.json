@@ -1,0 +1,23 @@
+{
+  "name": "siixseeeven-launcher",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SIIXSEEEVEN v1.0 - the two-click front-end for the larp runtime",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}
