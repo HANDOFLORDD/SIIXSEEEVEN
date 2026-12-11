@@ -1,0 +1,61 @@
+name: Community Benchmark / Hardware Report
+description: Share FPS, smoothness, VRAM usage, and feedback from your GPU/CPU to help tune future releases.
+title: "[Bench]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Community reports from **6 GB GPUs, 8 GB GPUs, 12 GB+ GPUs, and 6-core–16-core CPUs** directly guide what SIIXSEEEVEN optimizes next. Thank you for testing!
+
+  - type: input
+    id: version
+    attributes:
+      label: SIIXSEEEVEN Release Version
+      placeholder: "e.g. SIIXSEEEVEN v1.0.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware Spec
+      placeholder: |
+        - GPU & VRAM: e.g. RTX 2060 6 GB / RTX 3070 8 GB / RTX 4070 Super 12 GB
+        - CPU & Threads: e.g. i5-12400F (12T) / Ryzen 7 7800X3D (16T)
+        - RAM: e.g. 16 GB / 32 GB
+        - OS & Driver: Windows 11 24H2, NVIDIA 5xx.xx
+    validations:
+      required: true
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Launcher Settings Used
+      placeholder: |
+        - Auto tier picked: 6 GB Shield / 8 GB Champion / 12 GB+ Ultra
+        - Output Res / Upscaler / Quality: e.g. 1080p, DLSS Quality, FSR 2x FG (or MVFG 3x)
+        - Console profile: Series S / Series X
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Results & Feel (`F9` HUD or Anonymized Log)
+      description: Share your driving FPS, 1% lows, VRAM usage from F9, and how camera panning / city driving felt (stutters, pop-in, audio, visuals).
+      placeholder: |
+        - Native FPS / Displayed FG FPS:
+        - 1% Low / Frame time (ms):
+        - VRAM used (F9): e.g. 4.8 / 5.9G
+        - Feel & notes:
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: My post contains NO copyrighted game files, dumps, or personal file paths.
+          required: true

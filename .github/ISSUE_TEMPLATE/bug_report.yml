@@ -1,44 +1,32 @@
 name: Bug / Crash Report
-description: Report a crash, device removal, audio bug, input issue, or visual glitch (requires logs and hardware info).
+description: Report a crash, launcher error, runtime download failure, or visual glitch (with anonymized log).
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! **Issues without hardware details and `play.log` / `zip-logs` cannot be diagnosed and may be closed as incomplete.**
-        Please search existing issues first and check the latest release notes before filing.
-
-  - type: dropdown
-    id: channel
-    attributes:
-      label: Platform & Release Channel
-      description: Which build are you running?
-      options:
-        - Windows (NVIDIA) [Stable]
-        - Windows (AMD Radeon) [Test]
-        - Linux / SteamOS / Proton
-        - Built from source
-    validations:
-      required: true
+        Thanks for reporting! Use the launcher's **System -> Export Anonymized Log** button so your Windows username and folder paths are scrubbed automatically before sharing.
 
   - type: input
     id: version
     attributes:
-      label: Larp Version & Build Commit
-      description: Found in `Larp\BUILD.txt` or the first lines of `play.log`.
-      placeholder: "e.g. v1.1.8 (FULL zip) / main 33974a0"
+      label: SIIXSEEEVEN Release Version
+      description: Found in the launcher sidebar or release filename.
+      placeholder: "e.g. SIIXSEEEVEN v1.0.0"
     validations:
       required: true
 
   - type: dropdown
-    id: profile
+    id: tier
     attributes:
-      label: Console Profile
+      label: GPU Tier & Auto-Tuned Profile
       options:
-        - Xbox Series X (series-x.cmd)
-        - Xbox Series S (series-s.cmd)
-        - Custom launch command
+        - NVIDIA RTX (< 7 GB VRAM / 6 GB Shield)
+        - NVIDIA RTX (7–10 GB VRAM / 8 GB Champion)
+        - NVIDIA RTX (12 GB+ VRAM / Ultra)
+        - AMD Radeon (Untested Safe Mode)
+        - Intel Arc / Other (Untested Safe Mode)
     validations:
       required: true
 
@@ -46,12 +34,11 @@ body:
     id: hardware
     attributes:
       label: Hardware, Driver & OS
-      description: Exact GPU model, exact driver version (or Mesa/Proton version on Linux), CPU, RAM, and OS build.
       placeholder: |
-        - GPU: e.g. RTX 3070 Ti 8 GB / RX 7900 XT 20 GB
-        - Driver / Mesa / Proton: e.g. NVIDIA 581.xx / Adrenalin 26.11.2 / Mesa 26.3 + Proton Experimental
-        - CPU & RAM: e.g. Ryzen 5 5600X, 32 GB DDR4
-        - OS: e.g. Windows 11 24H2 / Arch Linux / SteamOS
+        - GPU: e.g. RTX 3060 6 GB Laptop / RTX 3070 8 GB / RTX 4070 12 GB
+        - NVIDIA Driver: e.g. 581.xx
+        - CPU & RAM: e.g. Ryzen 5 5600X (6C/12T), 16 GB DDR4
+        - OS: e.g. Windows 11 24H2
     validations:
       required: true
 
@@ -59,27 +46,16 @@ body:
     id: summary
     attributes:
       label: What Happened & Steps to Reproduce
-      description: Describe clearly what broke, when it happens (startup, shader compile, world entry, after X minutes), and whether it reproduces every run.
-    validations:
-      required: true
-
-  - type: textarea
-    id: settings
-    attributes:
-      label: Active Settings, Env Vars & Mods
-      description: List any non-default `settings.ini` options, `LARP_*` env vars, or mods/unlocker (or write "stock / no mods").
-      placeholder: "e.g. DLSS Quality, FG 2x, no mods, nv-profile --mb 2048 applied"
+      description: Did it happen during runtime download, shader warmup, world spawn, driving, or in the Crash Doctor banner?
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Logs (`bin\larp.exe zip-logs` or `play.log`)
-      description: |
-        Drag and drop the zip created by `bin\larp.exe zip-logs` (or `logs\play.log` + `data\<title_id>\crashes.log`).
-        For GPU hangs (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `LARP_D3D12_DRED=1` and attach that log.
-      placeholder: "Drag and drop zip-logs archive or play.log here"
+      label: Anonymized Log (`System -> Export Anonymized Log`)
+      description: Drag and drop the anonymized log file exported from the launcher (never paste personal folder paths).
+      placeholder: "Drag and drop your anonymized play.log here"
     validations:
       required: true
 
@@ -88,9 +64,7 @@ body:
     attributes:
       label: Pre-Submission Checklist
       options:
-        - label: I tested on the latest release for my channel (NVIDIA Stable / AMD Test / Linux-Proton).
+        - label: I tested on the latest release of SIIXSEEEVEN.
           required: true
-        - label: I searched open issues and confirmed this is not a duplicate.
-          required: true
-        - label: My report contains NO copyrighted game files, dumps, keys, or piracy/repack links.
+        - label: My report and attached logs contain NO game files, saves, keys, or personal paths.
           required: true

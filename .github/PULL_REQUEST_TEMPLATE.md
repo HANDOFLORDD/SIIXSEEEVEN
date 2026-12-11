@@ -1,42 +1,22 @@
 ## Summary
 <!-- Briefly explain what this PR fixes or improves and link any related issue(s), e.g. Fixes #123 -->
 
-## Should This Land? (Required — see `AGENTS.md` §3)
-- **Project Goal (`goal:*`):** *(shader-compile-speed / pipeline-caching / stability-crashes / frame-pacing-perf / visual-accuracy / amd-linux-parity / input-audio-ux / security-ci)*
-- **Net cost:** *(approx. lines changed, any new hot-path work, or `unsafe`)*
-- **New `LARP_*` env vars / settings:** *(None — OR name each new flag and state the plan to make it default or remove it)*
-- **Overlapping open PRs:** *(None — OR list related/competing PR numbers and how this fits/supersedes them)*
+## Shader / Pipeline Cache Impact (`cache:none` vs `cache:shader`)
+<!-- Check ONE — required so we keep zero-recompile releases separate from shader rebuilds -->
+- [ ] **`cache:none` (Preferred)** — 0 bytes changed in `crates/larp-shader/`, `crates/larp-gpu/src/intersect.rs`, `crates/larp-gpu/src/shader_cache.rs`, or `shaders/`
+- [ ] **`cache:shader` (Partial / Full)** — modifies shader translation or replacement shaders (state whether behind an opt-in env flag)
 
-## Root Cause / Motivation
-<!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
+## Cross-Hardware Compatibility (Every PC, Not Just One Rig)
+- [ ] Does not degrade **6 GB**, **8 GB**, or **12 GB+** VRAM tiers
+- [ ] Safe on both **<= 12-thread (6C)** and **> 12-thread** CPUs (`LARP_MMCSS_RELAY`, `LARP_ARENA_KEEP`)
+- [ ] Preserves AMD/Intel untested safe-mode guardrails (`LARP_HOST_FLOAT=0` when non-NVIDIA)
 
-## Shader / Pipeline Cache Impact
-<!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
-- [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
+## Before / After Evidence
+- **Measured impact:** *(Native FPS, Heavy-Driving ms/1k, 1% / 0.1% lows, p95 jitter, VRAM MB — or state `"unit-tested / docs / UI only"`)*
+- **Hardware tested on:** *(GPU, VRAM, CPU, RAM, NVIDIA driver, OS)*
 
-## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
-<!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
-- **Measured impact:** *(e.g., `larp translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
-- **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
-
-## Target Track & Risk Scope
-- [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
-- [ ] AMD-specific (vendor-gated or targets `amd-test`)
-- [ ] Linux / Proton-specific (gated behind `on_wine()` or `linux/` scripts)
-
-## Testing & Verification
-<!-- Be honest about what you actually ran — do not check boxes you deferred to CI -->
-- [ ] New regression / unit test added covering the fixed edge case or invariant
-- [ ] `cargo test --workspace` passes (`0` failed)
-- [ ] `cargo check --workspace --features diagnostics` passes
-- [ ] `cargo build --release -p larp` succeeds
-- [ ] Tested in-game on hardware: *(list GPU, driver, OS, profile — or explicitly state "unit-tested only")*
-
-## PR Quality & Hygiene Checklist
-- [ ] Focused on **one** clear fix or feature (no unrelated refactors, mega-PR bundles, or unreviewed AI dumps)
-- [ ] Every changed line reviewed by the author; no duplicate dependencies or broken `locales/*.json`
-- [ ] No binary files (`.exe`, `.dll`, `.pdb`), copyrighted game assets, dumps, or third-party repack links
-- [ ] Any `linux/*.sh` / `linux/*.env` edits use pure **LF** line endings
-- [ ] Preserves native Windows PSO blob scoping in `crates/larp-gpu/src/pipeline/blobs.rs` (PR #376)
+## Verification Checklist
+- [ ] Focused on **one** clear change (no unrelated rewrites)
+- [ ] Relevant tests pass (`cargo test --workspace` and/or `launcher` `npm run build` + `cargo test`)
+- [ ] `.\scripts\privacy-audit.ps1` passes (`0` private paths / `0` forbidden files)
+- [ ] No binaries (`.exe`, `.dll`, `.pdb`), game files, keys, saves, or personal logs committed

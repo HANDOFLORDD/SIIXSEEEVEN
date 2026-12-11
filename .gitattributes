@@ -2,3 +2,11 @@
 # Keep cache keys stable across Git checkout settings.
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
+
+# Exclude upstream replacement shader dumps from GitHub Linguist language stats
+# so the repository accurately reflects its Rust + TypeScript codebase.
+shaders/replace/** linguist-vendored
+*.views linguist-vendored
+*.interface linguist-vendored
+launcher/src-tauri/Cargo.lock linguist-generated
+Cargo.lock linguist-generated
