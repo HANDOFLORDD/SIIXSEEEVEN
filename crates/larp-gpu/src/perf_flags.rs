@@ -4,6 +4,13 @@
 
 use std::sync::OnceLock;
 
+/// Runtime-only environment variables that MUST NEVER be added to
+/// `larp_shader::SWITCHES` (guaranteed `cache:none`).
+pub(crate) const RUNTIME_ONLY: &[&str] = &[
+    "LARP_MIP_TIER0_MAX_SLOTS",
+    "LARP_MIP_TIER0_BUDGET_MS",
+];
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -95,7 +102,7 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{RUNTIME_ONLY, flag_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -112,6 +119,18 @@ mod tests {
             assert!(
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_only_vars_are_never_in_shader_switches() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER0_MAX_SLOTS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_MIP_TIER0_BUDGET_MS"));
+        for var in RUNTIME_ONLY {
+            assert!(
+                !larp_shader::SWITCHES.contains(var),
+                "{var} must remain runtime-only and never appear in larp_shader::SWITCHES"
             );
         }
     }

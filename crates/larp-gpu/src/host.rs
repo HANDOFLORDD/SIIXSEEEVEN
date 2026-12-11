@@ -8733,12 +8733,18 @@ impl Host {
         } else {
             crate::mips::remaining_us(presented, effective_emergency_ms)
         };
+        let tier0_max_slots = crate::mips::tier0_max_slots();
+        let tier0_budget_us = crate::mips::tier0_budget_us();
+        let prior_frame_us = if unbounded { 0 } else { crate::mips::frame_spent_us(presented) };
+        let prior_tier0_slots = if unbounded { 0 } else { crate::mips::frame_tier0_slots(presented) };
         let mut valve_changes = 0u64;
         let mut valve_bytes = 0u64;
         // The spike autopsy's counters, kept for the whole submission (read
         // only when `LARP_SPIKE_TRACE_MS` is set and only reported past 15 ms).
-        let mut max_tier = crate::mips::drain_tier(entry_pending, backlog_cap);
+        let entry_tier = crate::mips::drain_tier(entry_pending, backlog_cap);
+        let mut max_tier = entry_tier;
         let mut changes_drained = 0u64;
+        let mut tier0_changes_drained = 0u64;
         let mut shows_drained = 0u64;
         let mut record_us = 0u64;
         let mut ecl_us = 0u64;
@@ -8748,6 +8754,17 @@ impl Host {
         let mut shows_budget = crate::mips::POST_DEADLINE_SHOWS;
         let first = if unbounded {
             crate::mips::take_budgeted(crate::mips::budget())
+        } else if crate::mips::tier0_cap_reached(
+            entry_tier,
+            prior_tier0_slots,
+            prior_frame_us,
+            tier0_max_slots,
+            tier0_budget_us,
+        ) {
+            // This frame already drained at least one Tier-0 change and hit
+            // its Tier-0 slot cap or wall-clock budget: defer remaining Tier-0
+            // entries cleanly to the next frame.
+            Vec::new()
         } else if remaining_us == 0
             && !crate::mips::valve_allows_drain(
                 entry_pending,
@@ -8773,6 +8790,9 @@ impl Host {
             let ops = crate::mips::take_one_change().unwrap_or_default();
             if !ops.is_empty() {
                 changes_drained += 1;
+                if entry_tier == 0 {
+                    tier0_changes_drained += 1;
+                }
                 if remaining_us == 0 {
                     valve_changes += 1;
                     valve_bytes += entry_pending.saturating_sub(crate::mips::pending_upload_bytes());
@@ -9092,6 +9112,19 @@ impl Host {
                         let pending_now = crate::mips::pending_upload_bytes();
                         let tier = crate::mips::drain_tier(pending_now, backlog_cap);
                         max_tier = max_tier.max(tier);
+                        let frame_elapsed_us = prior_frame_us.saturating_add(
+                            mips_started
+                                .map_or(0, |started| now.saturating_duration_since(started).as_micros() as u64),
+                        );
+                        if crate::mips::tier0_cap_reached(
+                            tier,
+                            prior_tier0_slots.saturating_add(changes_drained),
+                            frame_elapsed_us,
+                            tier0_max_slots,
+                            tier0_budget_us,
+                        ) {
+                            break;
+                        }
                         let valve_rem_now =
                             valve_deadline.map_or(u64::MAX, |vd| vd.saturating_duration_since(now).as_micros() as u64);
                         let emergency_rem_now =
@@ -9126,6 +9159,9 @@ impl Host {
                                 valve_bytes += pending_now.saturating_sub(crate::mips::pending_upload_bytes());
                             }
                             changes_drained += 1;
+                            if tier == 0 {
+                                tier0_changes_drained += 1;
+                            }
                             shows_drained += ops.iter().filter(|op| matches!(op, Op::Shows { .. })).count() as u64;
                             all_ops.extend(ops);
                         } else {
@@ -9230,6 +9266,9 @@ impl Host {
             crate::spiketrace::record_mips_us(elapsed);
             if !unbounded {
                 crate::mips::add_frame_us(presented, elapsed);
+                if tier0_changes_drained > 0 {
+                    crate::mips::add_frame_tier0_slots(presented, tier0_changes_drained);
+                }
             }
             if spike && elapsed >= 15_000 {
                 // The structured autopsy of one mip spike (Chat 2's benchmark

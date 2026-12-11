@@ -889,6 +889,113 @@ pub(crate) fn valve_allows_drain(
     }
 }
 
+/// Default maximum Tier-0 mip changes a frame may drain
+/// (`LARP_MIP_TIER0_MAX_SLOTS`, `0`: uncapped legacy behavior).
+const DEFAULT_TIER0_MAX_SLOTS: u64 = 128;
+
+/// Largest `LARP_MIP_TIER0_MAX_SLOTS` honoured.
+const MOST_TIER0_MAX_SLOTS: u64 = 65_536;
+
+/// Default maximum Tier-0 mip drain wall clock per frame in microseconds
+/// (`LARP_MIP_TIER0_BUDGET_MS = 3.5`, `0`: uncapped legacy behavior).
+const DEFAULT_TIER0_BUDGET_US: u64 = 3_500;
+
+/// Largest `LARP_MIP_TIER0_BUDGET_MS` honoured, in microseconds (1 second).
+const MOST_TIER0_BUDGET_US: u64 = MOST_TIME_BUDGET_MS * 1_000;
+
+/// Maximum Tier-0 mip changes a frame may drain (`LARP_MIP_TIER0_MAX_SLOTS`,
+/// default [`DEFAULT_TIER0_MAX_SLOTS`], `0`/`off`/`false`/`no` for uncapped
+/// legacy behavior).
+fn parse_tier0_max_slots(value: Option<&str>) -> u64 {
+    let Some(value) = value else { return DEFAULT_TIER0_MAX_SLOTS };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_TIER0_MAX_SLOTS;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<u64>() {
+            Ok(slots) => slots.min(MOST_TIER0_MAX_SLOTS),
+            Err(_) => DEFAULT_TIER0_MAX_SLOTS,
+        },
+    }
+}
+
+/// Configured Tier-0 per-frame mip change cap (`LARP_MIP_TIER0_MAX_SLOTS`,
+/// default `128`, `0`: uncapped).
+pub(crate) fn tier0_max_slots() -> u64 {
+    static SLOTS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        let var = crate::perf_flags::RUNTIME_ONLY[0];
+        let slots = parse_tier0_max_slots(std::env::var(var).ok().as_deref());
+        tracing::info!(
+            slots,
+            "mips: max Tier-0 mip changes a frame may drain ({var}, 0: uncapped)"
+        );
+        slots
+    })
+}
+
+/// Maximum Tier-0 mip drain wall clock per frame in microseconds, from
+/// `LARP_MIP_TIER0_BUDGET_MS` (default `3.5` ms = [`DEFAULT_TIER0_BUDGET_US`],
+/// `0`/`off`/`false`/`no` for uncapped legacy behavior).
+fn parse_tier0_budget_us(value: Option<&str>) -> u64 {
+    let Some(value) = value else { return DEFAULT_TIER0_BUDGET_US };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return DEFAULT_TIER0_BUDGET_US;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "0.0" | "off" | "false" | "no" => 0,
+        _ => match trimmed.parse::<f64>() {
+            Ok(ms) if ms.is_finite() && ms >= 0.0 => {
+                if ms == 0.0 {
+                    0
+                } else {
+                    let clamped_ms = ms.min(MOST_TIME_BUDGET_MS as f64);
+                    ((clamped_ms * 1000.0).round() as u64).clamp(1, MOST_TIER0_BUDGET_US)
+                }
+            }
+            _ => DEFAULT_TIER0_BUDGET_US,
+        },
+    }
+}
+
+/// Configured Tier-0 per-frame mip drain wall clock in microseconds
+/// (`LARP_MIP_TIER0_BUDGET_MS`, default `3.5` ms, `0`: uncapped).
+pub(crate) fn tier0_budget_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let var = crate::perf_flags::RUNTIME_ONLY[1];
+        let us = parse_tier0_budget_us(std::env::var(var).ok().as_deref());
+        tracing::info!(
+            ms = us as f64 / 1e3,
+            "mips: max Tier-0 mip drain wall clock per frame ({var}, 0: uncapped)"
+        );
+        us
+    })
+}
+
+/// Whether a Tier-0 drain (`tier == 0`, backlog <= `LARP_MIP_MAX_BACKLOG_MB`)
+/// has reached its per-frame slot cap or wall-clock budget and should defer
+/// remaining entries to the next frame.
+///
+/// Always returns `false` for `tier >= 1` (leaving Tiers 1–3 valve logic
+/// untouched) and when `slots_drained == 0` (guaranteeing at least 1 slot of
+/// forward progress per frame).
+pub(crate) fn tier0_cap_reached(
+    tier: u8,
+    slots_drained: u64,
+    elapsed_us: u64,
+    max_slots: u64,
+    budget_us: u64,
+) -> bool {
+    if tier != 0 || slots_drained == 0 {
+        return false;
+    }
+    (max_slots > 0 && slots_drained >= max_slots) || (budget_us > 0 && elapsed_us >= budget_us)
+}
+
 /// The changes one submission past its frame's wall clock drains of a Tier-3
 /// backlog (`> 4 × LARP_MIP_MAX_BACKLOG_MB`, [`drain_tier`]) at most.
 pub(crate) const TIER3_BURST_CHANGES: u64 = 512;
@@ -943,6 +1050,26 @@ pub(crate) fn frame_spent_us(presented: u64) -> u64 {
 /// What is left of the frame `presented`'s wall clock for one submission.
 pub(crate) fn remaining_us(presented: u64, budget_ms: u64) -> u64 {
     (budget_ms * 1000).saturating_sub(frame_spent_us(presented))
+}
+
+/// Tier-0 mip changes `Host::mips_send` drained this frame, and the frame they
+/// were drained in: several submissions of one frame share one
+/// `LARP_MIP_TIER0_MAX_SLOTS` cap.
+static FRAME_TIER0_SLOTS: AtomicU64 = AtomicU64::new(0);
+static FRAME_TIER0_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Adds `slots` to what the frame `presented` has drained at Tier 0.
+pub(crate) fn add_frame_tier0_slots(presented: u64, slots: u64) {
+    if FRAME_TIER0_FRAME.swap(presented, Relaxed) != presented {
+        FRAME_TIER0_SLOTS.store(slots, Relaxed);
+    } else {
+        FRAME_TIER0_SLOTS.fetch_add(slots, Relaxed);
+    }
+}
+
+/// What the frame `presented` has drained at Tier 0 so far.
+pub(crate) fn frame_tier0_slots(presented: u64) -> u64 {
+    if FRAME_TIER0_FRAME.load(Relaxed) == presented { FRAME_TIER0_SLOTS.load(Relaxed) } else { 0 }
 }
 
 /// How many of a queue's ops its first whole change is (`0`: none complete
@@ -3519,12 +3646,13 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        DEFAULT_EMERGENCY_BUDGET_MS, DEFAULT_MAX_BACKLOG_MB, DEFAULT_VALVE_BUDGET_MS, POST_DEADLINE_SHOWS,
-        TIER3_BURST_CHANGES, TIER3_BURST_MS, WARMUP_PRESENTS, add_frame_us, backlog_exceeded, drain_tier,
-        drains_everything, emergency_backlog_bytes, hard_oom_backlog_bytes, mip_barrier_runs,
-        parse_batch_mip_barriers, parse_budget, parse_emergency_budget_ms, parse_max_backlog_bytes,
-        parse_mips_precreate, parse_time_budget_ms, parse_valve_budget_ms, remake_slots, remaining_us, take_front,
-        tier3_burst_spent, valve_allows_drain,
+        DEFAULT_EMERGENCY_BUDGET_MS, DEFAULT_MAX_BACKLOG_MB, DEFAULT_TIER0_BUDGET_US, DEFAULT_TIER0_MAX_SLOTS,
+        DEFAULT_VALVE_BUDGET_MS, POST_DEADLINE_SHOWS, TIER3_BURST_CHANGES, TIER3_BURST_MS, WARMUP_PRESENTS,
+        add_frame_tier0_slots, add_frame_us, backlog_exceeded, drain_tier, drains_everything, emergency_backlog_bytes,
+        frame_tier0_slots, hard_oom_backlog_bytes, mip_barrier_runs, parse_batch_mip_barriers, parse_budget,
+        parse_emergency_budget_ms, parse_max_backlog_bytes, parse_mips_precreate, parse_tier0_budget_us,
+        parse_tier0_max_slots, parse_time_budget_ms, parse_valve_budget_ms, remake_slots, remaining_us, take_front,
+        tier0_cap_reached, tier3_burst_spent, valve_allows_drain,
     };
 
     // The queue's own scans take iterators (they never build a cost list for
@@ -3982,5 +4110,142 @@ mod budget_tests {
         assert!(queue.is_empty(), "every change was drained");
         assert_eq!(taken, CHANGES * OPS);
         assert!(elapsed < std::time::Duration::from_millis(100), "draining {CHANGES} changes took {elapsed:?}");
+    }
+
+    /// `LARP_MIP_TIER0_MAX_SLOTS` defaults to 128 (`0` = uncapped) and
+    /// `LARP_MIP_TIER0_BUDGET_MS` defaults to 3.5 ms (`0` = uncapped).
+    #[test]
+    fn tier0_cap_switches_parse_defaults_zero_and_bounds() {
+        assert_eq!(DEFAULT_TIER0_MAX_SLOTS, 128);
+        assert_eq!(parse_tier0_max_slots(None), 128);
+        assert_eq!(parse_tier0_max_slots(Some("")), 128);
+        assert_eq!(parse_tier0_max_slots(Some("   ")), 128);
+        for off in ["0", "off", "OFF", "false", "no", " Off "] {
+            assert_eq!(parse_tier0_max_slots(Some(off)), 0, "{off:?} uncapped");
+        }
+        assert_eq!(parse_tier0_max_slots(Some("64")), 64);
+        assert_eq!(parse_tier0_max_slots(Some(" 256 ")), 256);
+        assert_eq!(parse_tier0_max_slots(Some("999999")), 65_536);
+        for bad in ["lots", "-4", "1.5", "0x10"] {
+            assert_eq!(parse_tier0_max_slots(Some(bad)), 128, "{bad:?} falls back to default");
+        }
+
+        assert_eq!(DEFAULT_TIER0_BUDGET_US, 3_500);
+        assert_eq!(parse_tier0_budget_us(None), 3_500);
+        assert_eq!(parse_tier0_budget_us(Some("")), 3_500);
+        assert_eq!(parse_tier0_budget_us(Some("   ")), 3_500);
+        for off in ["0", "0.0", "0.00", "off", "OFF", "false", "no", " Off "] {
+            assert_eq!(parse_tier0_budget_us(Some(off)), 0, "{off:?} uncapped");
+        }
+        assert_eq!(parse_tier0_budget_us(Some("3.5")), 3_500);
+        assert_eq!(parse_tier0_budget_us(Some(" 1.25 ")), 1_250);
+        assert_eq!(parse_tier0_budget_us(Some("2")), 2_000);
+        assert_eq!(parse_tier0_budget_us(Some("0.0001")), 1, "tiny positive stays positive");
+        assert_eq!(parse_tier0_budget_us(Some("99999")), 1_000_000, "clamped to 1 second");
+        for bad in ["lots", "-3.5", "-0.0", "NaN", "inf", "0x10"] {
+            assert_eq!(parse_tier0_budget_us(Some(bad)), 3_500, "{bad:?} falls back to default");
+        }
+    }
+
+    /// Tier-0 respects both the slot cap and wall-clock budget, guarantees at
+    /// least one slot of forward progress, preserves remaining entries in FIFO
+    /// order for the next frame, and leaves Tiers 1–3 completely untouched.
+    #[test]
+    fn tier0_drain_respects_slot_cap_and_budget_preserving_order() {
+        // Always allows >= 1 slot for forward progress, even if budget is already met.
+        assert!(!tier0_cap_reached(0, 0, 10_000, 1, 3_500));
+        // Stops at slot cap OR budget cap at Tier 0.
+        assert!(!tier0_cap_reached(0, 127, 3_499, 128, 3_500));
+        assert!(tier0_cap_reached(0, 128, 0, 128, 3_500));
+        assert!(tier0_cap_reached(0, 1, 3_500, 128, 3_500));
+        // `0` disables each cap independently (uncapped legacy behavior when both are 0).
+        assert!(!tier0_cap_reached(0, 10_000, 50_000, 0, 0));
+        assert!(!tier0_cap_reached(0, 10_000, 3_499, 0, 3_500));
+        assert!(tier0_cap_reached(0, 10_000, 3_500, 0, 3_500));
+        assert!(!tier0_cap_reached(0, 127, 50_000, 128, 0));
+        assert!(tier0_cap_reached(0, 128, 50_000, 128, 0));
+        // Tiers 1, 2, 3 are never gated by the Tier-0 cap.
+        for higher_tier in [1u8, 2, 3] {
+            assert!(!tier0_cap_reached(higher_tier, 500, 50_000, 128, 3_500));
+        }
+
+        // Simulate draining a Tier-0 queue of 10 ordered changes (2 ops each: upload + show)
+        // under a slot cap of 4 changes/frame: must drain [0..4], [4..8], [8..10] in exact order.
+        let make_queue = |n: u64| -> std::collections::VecDeque<(u64, bool)> {
+            (0..n).flat_map(|id| [(id, false), (id, true)]).collect()
+        };
+        let mut q = make_queue(10);
+        let mut frames: Vec<Vec<u64>> = Vec::new();
+        while !q.is_empty() {
+            let mut drained_ids = Vec::new();
+            let mut slots = 0u64;
+            while !tier0_cap_reached(0, slots, 0, 4, 3_500) {
+                let count = super::first_change(q.iter().map(|&(_, ends)| ends));
+                if count == 0 {
+                    break;
+                }
+                let change = take_front(&mut q, count);
+                drained_ids.push(change.last().unwrap().0);
+                slots += 1;
+            }
+            frames.push(drained_ids);
+        }
+        assert_eq!(frames, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]]);
+
+        // Simulate draining under the wall-clock budget (1_200 us/change, budget = 3_500 us):
+        // after 3 changes elapsed = 3_600 us >= 3_500 us, so frame 1 stops at [0, 1, 2]
+        // and defers [3..7] in exact FIFO order.
+        let mut q = make_queue(7);
+        let mut frames_by_time: Vec<Vec<u64>> = Vec::new();
+        while !q.is_empty() {
+            let mut drained_ids = Vec::new();
+            let mut slots = 0u64;
+            let mut elapsed_us = 0u64;
+            while !tier0_cap_reached(0, slots, elapsed_us, 128, 3_500) {
+                let count = super::first_change(q.iter().map(|&(_, ends)| ends));
+                if count == 0 {
+                    break;
+                }
+                let change = take_front(&mut q, count);
+                drained_ids.push(change.last().unwrap().0);
+                slots += 1;
+                elapsed_us += 1_200;
+            }
+            frames_by_time.push(drained_ids);
+        }
+        assert_eq!(frames_by_time, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+
+        // Even when a single change takes 5_000 us (> 3_500 us budget), forward progress
+        // guarantees 1 slot per frame while preserving order.
+        let mut q = make_queue(3);
+        let mut slow_frames: Vec<Vec<u64>> = Vec::new();
+        while !q.is_empty() {
+            let mut drained_ids = Vec::new();
+            let mut slots = 0u64;
+            let mut elapsed_us = 0u64;
+            while !tier0_cap_reached(0, slots, elapsed_us, 128, 3_500) {
+                let count = super::first_change(q.iter().map(|&(_, ends)| ends));
+                if count == 0 {
+                    break;
+                }
+                let change = take_front(&mut q, count);
+                drained_ids.push(change.last().unwrap().0);
+                slots += 1;
+                elapsed_us += 5_000;
+            }
+            slow_frames.push(drained_ids);
+        }
+        assert_eq!(slow_frames, vec![vec![0], vec![1], vec![2]]);
+
+        // Per-frame Tier-0 slot accounting shares one cap across submissions of a frame
+        // and resets on the next present.
+        let frame = 8_000_456;
+        assert_eq!(frame_tier0_slots(frame), 0);
+        add_frame_tier0_slots(frame, 60);
+        assert_eq!(frame_tier0_slots(frame), 60);
+        add_frame_tier0_slots(frame, 68);
+        assert_eq!(frame_tier0_slots(frame), 128);
+        assert!(tier0_cap_reached(0, frame_tier0_slots(frame), 500, 128, 3_500));
+        assert_eq!(frame_tier0_slots(frame + 1), 0, "next present starts fresh");
     }
 }
